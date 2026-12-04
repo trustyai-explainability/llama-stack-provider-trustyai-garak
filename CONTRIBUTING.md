@@ -93,6 +93,13 @@ exception is pull requests from branches of the upstream repository
 (trustyai-explainability), where CI commits the regenerated file to the branch
 instead. The same workflow runs in midstream and downstream.
 
+The downstream image is built for x86_64, aarch64, ppc64le and s390x, but its
+pull-request builds cover x86_64 and aarch64 only. CI therefore also checks that the
+index has a wheel of every locked version each of those architectures installs (`make check-arch-wheels`,
+`scripts/check_arch_wheels.py`), on pull requests that change the lock and weekly.
+If it fails, that version is missing from the AIPCC index for that architecture:
+pick a version that has it, or ask the AIPCC team to build it.
+
 ## Project Structure
 
 See [ARCHITECTURE.md](ARCHITECTURE.md) for a detailed module-by-module breakdown.
