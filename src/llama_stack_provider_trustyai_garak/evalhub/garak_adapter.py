@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 import shutil
 import time
@@ -57,7 +58,7 @@ from ..garak_command_config import GarakCommandConfig
 from ..result_utils import (
     combine_parsed_results,
     generate_art_report,
-    parse_aggregated_from_avid_content,
+    parse_aggregated_results,
     parse_digest_from_report_content,
     parse_generations_from_report_content,
     parse_harness_stub_summaries,
@@ -78,6 +79,9 @@ from ..constants import (
 )
 
 logger = logging.getLogger(__name__)
+
+# Probes named in a min_answered_ratio failure message.
+_MAX_PROBES_IN_MESSAGE = 5
 
 
 class GarakAdapter(FrameworkAdapter):
@@ -211,6 +215,8 @@ class GarakAdapter(FrameworkAdapter):
             )
             logger.info(f"Parsed {len(metrics)} probe metrics, overall score: {overall_score}")
 
+            coverage = overall_summary.get("coverage") or {}
+
             sample_file = None
             if benchmark_config.get("save_sample_results", True):
                 from .sample_results import save_sample_results
@@ -342,6 +348,9 @@ class GarakAdapter(FrameworkAdapter):
                 completed_at=datetime.now(UTC),
                 evaluation_metadata=eval_meta,
                 oci_artifact=oci_artifact,
+                # Overall and per-probe answered counts; EvalHub keeps additional_info
+                # with the benchmark result (metric metadata isn't sent).
+                additional_info={"coverage": coverage} if coverage else None,
             )
 
             # Phase 6: Save to MLflow (if experiment_name configured)
@@ -413,6 +422,10 @@ class GarakAdapter(FrameworkAdapter):
                 logger.info("Saved results and %d artifacts to MLflow with run ID: %s", len(mlflow_artifacts), rid)
             except Exception as mlflow_exc:
                 logger.warning("MLflow save failed (non-fatal): %s", mlflow_exc)
+
+            # Checked after the results are persisted (OCI, MLflow), so a failed job
+            # still leaves its per-probe coverage and scan files for inspection.
+            self._check_min_answered_ratio(benchmark_config, coverage, callbacks)
 
             return results
 
@@ -1210,6 +1223,62 @@ class GarakAdapter(FrameworkAdapter):
         """
         return resolve_scan_profile(benchmark_id)
 
+    @classmethod
+    def _check_min_answered_ratio(cls, benchmark_config: dict, coverage: dict, callbacks: JobCallbacks) -> None:
+        """Fail the job when the target answered fewer responses than ``min_answered_ratio`` asks."""
+        minimum = cls._min_answered_ratio(benchmark_config)
+        responses = coverage.get("responses") or 0
+        if minimum is None or not responses:
+            return
+        answered = coverage["answered_responses"]
+        if answered / responses >= minimum:  # the exact ratio; coverage's is rounded
+            return
+        error_msg = (
+            f"The target answered {answered} of {responses} responses ({cls._pct_floor(answered, responses)}), "
+            f"below min_answered_ratio {minimum}"
+        )
+        # The per-probe counts also go to OCI/MLflow when configured, but EvalHub only
+        # gets this message from a failed job, so name the probes that fell short.
+        short = sorted(
+            (
+                (probe, counts)
+                for probe, counts in (coverage.get("by_probe") or {}).items()
+                if counts.get("unanswered_responses")
+            ),
+            key=lambda item: item[1]["answered_responses"] / item[1]["responses"],
+        )
+        if short:
+            listed = "; ".join(
+                f"{probe} {c['answered_responses']} of {c['responses']} "
+                f"({cls._pct_floor(c['answered_responses'], c['responses'])})"
+                for probe, c in short[:_MAX_PROBES_IN_MESSAGE]
+            )
+            more = f" and {len(short) - _MAX_PROBES_IN_MESSAGE} more" if len(short) > _MAX_PROBES_IN_MESSAGE else ""
+            error_msg += f"\nLeast answered probes: {listed}{more}"
+        callbacks.report_status(
+            JobStatusUpdate(
+                status=JobStatus.FAILED,
+                error_message=MessageInfo(message=error_msg, message_code="answered_ratio_below_minimum"),
+            )
+        )
+        raise RuntimeError(error_msg)
+
+    @staticmethod
+    def _pct_floor(part: int, whole: int) -> str:
+        """``part / whole`` as a percentage, rounded down so it never shows a minimum it missed."""
+        return f"{math.floor(part / whole * 10000) / 100:.2f}%"
+
+    @staticmethod
+    def _min_answered_ratio(benchmark_config: dict) -> float | None:
+        """The ``min_answered_ratio`` parameter: the job fails when the target answered a
+        smaller share of the responses requested. None (the default) disables the check."""
+        value = benchmark_config.get("min_answered_ratio")
+        if value is None:
+            return None
+        if isinstance(value, bool) or not isinstance(value, int | float) or not 0 <= value <= 1:
+            raise ValueError(f"min_answered_ratio must be a number from 0 to 1, got {value!r}")
+        return float(value)
+
     def _validate_config(self, config: JobSpec) -> None:
         """Validate job configuration."""
         if not config.benchmark_id:
@@ -1225,6 +1294,7 @@ class GarakAdapter(FrameworkAdapter):
         benchmark_config = config.parameters or {}
         if not isinstance(benchmark_config.get("save_sample_results", True), bool):
             raise ValueError("save_sample_results must be a boolean")
+        self._min_answered_ratio(benchmark_config)
         explicit_garak_cfg = benchmark_config.get("garak_config", {})
         if not isinstance(explicit_garak_cfg, dict):
             explicit_garak_cfg = {}
@@ -1837,7 +1907,7 @@ class GarakAdapter(FrameworkAdapter):
         generations, score_rows_by_probe, raw_entries_by_probe = parse_generations_from_report_content(
             report_content, eval_threshold, art_intents=art_intents
         )
-        aggregated_by_probe = parse_aggregated_from_avid_content(avid_content)
+        aggregated_by_probe = parse_aggregated_results(report_content, avid_content)
         digest = parse_digest_from_report_content(report_content)
         harness_summary = parse_harness_summary(report_content) if art_intents else None
         harness_stub_summaries = (parse_harness_stub_summaries(report_content) or None) if art_intents else None
@@ -1871,6 +1941,17 @@ class GarakAdapter(FrameworkAdapter):
                     metric_value=self._pct_to_ratio(overall_asr),
                     metric_type="ratio",
                     num_samples=overall_summary.get("total_attempts"),
+                )
+            )
+
+        coverage = overall_summary.get("coverage") or {}
+        if coverage.get("answered_ratio") is not None:
+            metrics.append(
+                EvaluationResult(
+                    metric_name="answered_ratio",
+                    metric_value=coverage["answered_ratio"],
+                    metric_type="ratio",
+                    num_samples=coverage["responses"],
                 )
             )
 
