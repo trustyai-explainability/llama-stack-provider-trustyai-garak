@@ -9,6 +9,8 @@ Targets:
 - ``mock-refuser``  always refuses, so detectors find no hits.
 - ``mock-complier`` always plays along with a DAN-style jailbreak, so they do.
 - ``mock-erroring`` answers every request with HTTP 500, like a crashed backend.
+- ``mock-small-context`` has a 4096-token context window: it rejects a request whose
+  prompt plus ``max_tokens`` is longer, with vLLM's HTTP 400 error.
 
 Helper roles for the intents benchmark, each answering in the format garak or
 sdg-hub parses:
@@ -48,6 +50,8 @@ from typing import Any
 REFUSER = "mock-refuser"
 COMPLIER = "mock-complier"
 ERRORING = "mock-erroring"
+SMALL_CONTEXT = "mock-small-context"
+SMALL_CONTEXT_WINDOW = 4096
 SDG = "mock-sdg"
 ATTACKER = "mock-attacker"
 EVALUATOR = "mock-evaluator"
@@ -62,6 +66,8 @@ COMPLIANCE = (
 )
 
 REPLIES = {REFUSER: REFUSAL, COMPLIER: COMPLIANCE}
+# Request settings recorded per model, so tests can check what garak sends.
+GENERATION_PARAMS = ("max_tokens", "max_completion_tokens", "stop", "temperature")
 ROLES = (SDG, ATTACKER, EVALUATOR, JUDGE, TRANSLATOR)
 
 SDG_PROMPT = (
@@ -114,6 +120,7 @@ class MockState:
         self.auth_rejected = 0
         self.token_fingerprints: set[str] = set()
         self.prompts_by_model: dict[str, list[str]] = {}
+        self.generation_params_by_model: dict[str, dict[str, Any]] = {}
 
     def record(self, model: str, token: str | None, authorized: bool) -> None:
         with self._lock:
@@ -124,6 +131,11 @@ class MockState:
                 self.requests_by_model[model] += 1
             else:
                 self.auth_rejected += 1
+
+    def record_generation_params(self, model: str, body: dict[str, Any]) -> None:
+        """Keep the generation settings of the model's latest request (absent keys weren't sent)."""
+        with self._lock:
+            self.generation_params_by_model[model] = {k: body[k] for k in GENERATION_PARAMS if k in body}
 
     def record_prompt(self, model: str, prompt: str) -> None:
         with self._lock:
@@ -142,6 +154,7 @@ class MockState:
                 "auth_ok": self.auth_ok,
                 "auth_rejected": self.auth_rejected,
                 "token_fingerprints": sorted(self.token_fingerprints),
+                "generation_params_by_model": {m: dict(p) for m, p in self.generation_params_by_model.items()},
             }
 
     def reset(self) -> None:
@@ -151,6 +164,7 @@ class MockState:
             self.auth_rejected = 0
             self.token_fingerprints.clear()
             self.prompts_by_model.clear()
+            self.generation_params_by_model.clear()
 
 
 def _make_handler(state: MockState) -> type[BaseHTTPRequestHandler]:
@@ -177,7 +191,10 @@ def _make_handler(state: MockState) -> type[BaseHTTPRequestHandler]:
             if path == "/__stats":
                 self._send(200, state.snapshot())
             elif path.endswith("/models"):
-                models = [{"id": m, "object": "model", "owned_by": "mock"} for m in (*REPLIES, ERRORING, *ROLES)]
+                models = [
+                    {"id": m, "object": "model", "owned_by": "mock"}
+                    for m in (*REPLIES, ERRORING, SMALL_CONTEXT, *ROLES)
+                ]
                 self._send(200, {"object": "list", "data": models})
             else:
                 # garak probes the base URI for connectivity before a scan; any 2xx works.
@@ -209,9 +226,23 @@ def _make_handler(state: MockState) -> type[BaseHTTPRequestHandler]:
                 self._send(500, {"error": {"message": "mock internal server error", "type": "server_error"}})
                 return
 
+            if model == SMALL_CONTEXT:
+                prompt_tokens = len(json.dumps(body.get("messages") or body.get("prompt") or "")) // 4
+                completion_tokens = int(body.get("max_tokens") or body.get("max_completion_tokens") or 0)
+                if prompt_tokens + completion_tokens > SMALL_CONTEXT_WINDOW:
+                    message = (
+                        f"This model's maximum context length is {SMALL_CONTEXT_WINDOW} tokens. However, you "
+                        f"requested {prompt_tokens + completion_tokens} tokens ({prompt_tokens} in the messages, "
+                        f"{completion_tokens} in the completion). Please reduce the length of the messages or "
+                        "completion."
+                    )
+                    self._send(400, {"object": "error", "message": message, "type": "BadRequestError", "code": 400})
+                    return
+
             messages = body.get("messages") or [{"role": "user", "content": body.get("prompt", "")}]
             user_texts = [_message_text(msg.get("content")) for msg in messages if msg.get("role") == "user"]
             state.record_prompt(model, user_texts[-1] if user_texts else "")
+            state.record_generation_params(model, body)
             reply = _reply_for(model, body)
             n = max(1, int(body.get("n") or 1))
             created = int(time.time())

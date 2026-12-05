@@ -24,6 +24,7 @@ import logging
 import os
 import shutil
 import time
+from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
 from tempfile import mkdtemp
@@ -52,7 +53,14 @@ from ..core.config_resolution import (
     resolve_scan_profile,
     resolve_timeout_seconds,
 )
-from ..core.garak_runner import MAX_STDERR_CHARS, convert_to_avid_report, GarakScanResult, run_garak_scan
+from ..core.garak_runner import (
+    MAX_STDERR_CHARS,
+    GarakScanResult,
+    _extract_scan_log_issues,
+    convert_to_avid_report,
+    run_garak_scan,
+    target_max_tokens,
+)
 from ..garak_command_config import GarakCommandConfig
 from ..result_utils import (
     combine_parsed_results,
@@ -188,6 +196,10 @@ class GarakAdapter(FrameworkAdapter):
                 else:
                     error_msg = "Unknown error"
                 error_msg += result.log_errors_excerpt()
+                # Lead with the cause when the target rejected requests for its context window.
+                context_window = result.context_window_message(target_max_tokens(garak_config_dict))
+                if context_window:
+                    error_msg = f"{context_window}\n{error_msg}"
 
                 callbacks.report_status(
                     JobStatusUpdate(
@@ -202,6 +214,7 @@ class GarakAdapter(FrameworkAdapter):
 
             # Phase 4: Parse results (common to both modes)
             callbacks.report_status(JobStatusUpdate(status=JobStatus.RUNNING, phase=JobPhase.POST_PROCESSING))
+            self._warn_about_context_window(result, garak_config_dict, callbacks)
             logger.info("Parsing scan results")
 
             metrics, overall_score, num_examples, overall_summary = self._parse_results(
@@ -1210,6 +1223,46 @@ class GarakAdapter(FrameworkAdapter):
         """
         return resolve_scan_profile(benchmark_id)
 
+    @staticmethod
+    def _warn_about_context_window(result: GarakScanResult, garak_config_dict: dict, callbacks: JobCallbacks) -> None:
+        """Warn EvalHub when a completed scan lost requests to the target's context window.
+
+        The scan still completes, but the rejected prompts got no answer, so say why
+        instead of leaving the gap unexplained. In KFP mode the scan.log comes with the
+        downloaded results.
+        """
+        log_errors = result.log_errors
+        scan_log = result.report_prefix.parent / "scan.log"
+        if not log_errors and scan_log.exists():
+            log_errors = _extract_scan_log_issues(scan_log, log=False)
+        message = replace(result, log_errors=log_errors).context_window_message(target_max_tokens(garak_config_dict))
+        if not message:
+            return
+        logger.warning(message)
+        callbacks.report_status(
+            JobStatusUpdate(
+                status=JobStatus.RUNNING,
+                phase=JobPhase.POST_PROCESSING,
+                warning_message=MessageInfo(message=message, message_code="target_context_window_exceeded"),
+            )
+        )
+
+    @staticmethod
+    def _model_parameters(config: JobSpec, benchmark_config: dict) -> dict:
+        """The job's generation settings for the target: ``model.parameters``, else
+        ``parameters.model_parameters``. Missing or empty means none; anything else
+        must be an object."""
+        for source, value in (
+            ("model.parameters", getattr(config.model, "parameters", None)),
+            ("model_parameters", benchmark_config.get("model_parameters")),
+        ):
+            if value is None or value == {}:
+                continue
+            if not isinstance(value, dict):
+                raise ValueError(f"{source} must be an object, got {type(value).__name__}")
+            return value
+        return {}
+
     def _validate_config(self, config: JobSpec) -> None:
         """Validate job configuration."""
         if not config.benchmark_id:
@@ -1279,10 +1332,7 @@ class GarakAdapter(FrameworkAdapter):
                 profile.get("name"),
             )
 
-        if hasattr(config.model, "parameters"):
-            model_params = config.model.parameters
-        else:
-            model_params = benchmark_config.get("model_parameters")
+        model_params = self._model_parameters(config, benchmark_config)
 
         model_type = benchmark_config.get("model_type", DEFAULT_MODEL_TYPE)
         # set generators if not already set by user (because there's a eval-hub config.model for this)
@@ -1300,8 +1350,19 @@ class GarakAdapter(FrameworkAdapter):
                 model_endpoint=raw_model_url.strip().rstrip("/"),
                 model_name=config.model.name,
                 api_key=api_key,
-                extra_params=model_params or TARGET_DEFAULT_PARAMETERS,
+                # Merged, so a job setting e.g. temperature keeps the max_tokens and
+                # stop defaults instead of falling back to garak's (150 tokens, ["#", ";"]).
+                extra_params={**TARGET_DEFAULT_PARAMETERS, **model_params},
             )
+        elif model_type == DEFAULT_MODEL_TYPE:
+            # The job configured the generator itself: fill in what it left unset, so
+            # it doesn't get garak's legacy stop list and token cap either.
+            namespace = garak_config.plugins.generators.get("openai")
+            if isinstance(namespace, dict) and isinstance(namespace.get("OpenAICompatible"), dict):
+                target = namespace["OpenAICompatible"]
+                for key, value in {**TARGET_DEFAULT_PARAMETERS, **model_params}.items():
+                    if key not in target and key not in namespace:
+                        target[key] = value
 
         garak_config.plugins.target_type = model_type
         garak_config.plugins.target_name = config.model.name
