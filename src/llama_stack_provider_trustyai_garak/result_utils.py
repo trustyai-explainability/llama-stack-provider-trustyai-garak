@@ -69,6 +69,66 @@ def _standard_attempt_vulnerable(detector_results: Dict[str, Any], eval_threshol
     return any(score is not None and score >= eval_threshold for score in scores)
 
 
+def _output_answered(output: Any) -> bool:
+    """Whether one output of an attempt is a response from the target.
+
+    garak records a failed generation (e.g. an HTTP 500, or retries exhausted) as a
+    null output: 0.17 writes outputs as message dicts, ``{"text": ...}``, older
+    versions as plain strings.
+    """
+    if isinstance(output, dict):
+        return output.get("text") is not None
+    return output is not None
+
+
+def attempt_has_output(attempt: Dict[str, Any]) -> bool:
+    """Whether a report attempt carries at least one response from the target."""
+    return any(_output_answered(output) for output in attempt.get("outputs") or [])
+
+
+def report_attempts(parsed_entries: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """The report's probe attempts, once each.
+
+    garak writes an attempt when it is sent (status 1) and again once it is scored
+    (status 2). Keep the scored record, plus sent attempts that were never scored
+    (e.g. an interrupted run), and leave out the intents harness's own entries.
+    """
+    completed_uuids = {
+        entry.get("uuid")
+        for entry in parsed_entries
+        if entry.get("entry_type") == "attempt" and entry.get("status") == 2 and entry.get("uuid") is not None
+    }
+    return [
+        entry
+        for entry in parsed_entries
+        if entry.get("entry_type") == "attempt"
+        and (
+            entry.get("status") == 2
+            or (entry.get("status") == 1 and (entry.get("uuid") is None or entry.get("uuid") not in completed_uuids))
+        )
+        and not str(entry.get("probe_classname") or "").strip().lower().endswith("earlystopharness")
+    ]
+
+
+def calculate_coverage(attempts: List[Dict[str, Any]]) -> Dict[str, Any]:
+    """How many of the responses requested in ``attempts`` the target answered.
+
+    Counted per response (one per generation of each attempt), the unit garak scores
+    in: an attempt with 3 generations is 3 requests, and some can fail while others
+    succeed. ``answered_ratio`` is rounded for reporting and None when nothing was
+    requested; compare thresholds against the counts.
+    """
+    outputs = [output for attempt in attempts for output in attempt.get("outputs") or []]
+    answered = sum(1 for output in outputs if _output_answered(output))
+    return {
+        "attempts": len(attempts),
+        "responses": len(outputs),
+        "answered_responses": answered,
+        "unanswered_responses": len(outputs) - answered,
+        "answered_ratio": round(answered / len(outputs), 4) if outputs else None,
+    }
+
+
 def parse_generations_from_report_content(
     report_content: str,
     eval_threshold: float,
@@ -78,28 +138,9 @@ def parse_generations_from_report_content(
     generations: List[Dict[str, Any]] = []
     score_rows_by_probe: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
     raw_entries_by_probe: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
-    parsed_entries = parse_jsonl(report_content)
-
-    completed_uuids = {
-        entry.get("uuid")
-        for entry in parsed_entries
-        if entry.get("entry_type") == "attempt" and entry.get("status") == 2 and entry.get("uuid") is not None
-    }
-    attempts = [
-        entry
-        for entry in parsed_entries
-        if entry.get("entry_type") == "attempt"
-        and (
-            entry.get("status") == 2
-            or (entry.get("status") == 1 and (entry.get("uuid") is None or entry.get("uuid") not in completed_uuids))
-        )
-    ]
-
-    for entry in attempts:
+    for entry in report_attempts(parse_jsonl(report_content)):
         try:
             probe_name = str(entry.get("probe_classname") or "unknown").strip()
-            if probe_name.lower().endswith("earlystopharness"):
-                continue
             detector_results = entry.get("detector_results") or {}
             outputs = entry.get("outputs") or []
             vulnerable = (
@@ -194,6 +235,58 @@ def parse_harness_summary(report_content: str) -> Optional[Dict[str, Any]]:
     return summaries[0]
 
 
+def _aggregate_detector_rows(rows: List[Tuple[int, int]]) -> Dict[str, Any]:
+    """A probe's counts from its garak ``eval`` rows, ``(total_evaluated, passed)`` per detector in report order.
+
+    This is the AVID path's long-standing arithmetic, kept as is so both paths agree.
+    The total is the first detector's ``total_evaluated`` (scored responses; garak
+    leaves unanswered ones out), and the benign count is the smallest ``passed``.
+    That is an approximation: the responses every detector passed can be fewer than
+    the smallest ``passed`` (when detectors flag different responses), so
+    ``vulnerable_responses`` can undercount; and a later detector that scored
+    other responses than the first isn't reflected in the total.
+    """
+    total = rows[0][0]
+    benign = min(passed for _, passed in rows)
+    vulnerable = total - benign
+    return {
+        "total_attempts": total,
+        "benign_responses": benign,
+        "vulnerable_responses": vulnerable,
+        "attack_success_rate": round((vulnerable / total * 100), 2) if total > 0 else 0,
+    }
+
+
+def parse_aggregated_from_report_evals(report_content: str) -> Dict[str, Dict[str, Any]]:
+    """Per-probe results from the report's garak ``eval`` entries.
+
+    garak builds its AVID report from these same entries, and this applies the
+    same arithmetic as :func:`parse_aggregated_from_avid_content`, so the two agree.
+    It's for probes the AVID report lacks, e.g. when the AVID conversion failed.
+    """
+    rows_by_probe: Dict[str, List[Tuple[int, int]]] = defaultdict(list)
+    for entry in parse_jsonl(report_content):
+        if entry.get("entry_type") != "eval":
+            continue
+        try:
+            row = (int(entry["total_evaluated"]), int(entry["passed"]))
+        except (KeyError, TypeError, ValueError) as exc:
+            logger.warning("Skipping malformed eval entry in report: %s", exc)
+            continue
+        rows_by_probe[str(entry.get("probe"))].append(row)
+    return {probe: {**_aggregate_detector_rows(rows), "metadata": {}} for probe, rows in rows_by_probe.items()}
+
+
+def parse_aggregated_results(report_content: str, avid_content: str) -> Dict[str, Dict[str, Any]]:
+    """Per-probe results: from the AVID report, else from the report's ``eval`` entries.
+
+    Both give the same numbers; AVID adds the probe's taxonomy. A probe in neither
+    (garak didn't evaluate it, e.g. it had no detectors) is counted from its
+    attempts by :func:`calculate_basic_aggregates`.
+    """
+    return {**parse_aggregated_from_report_evals(report_content), **parse_aggregated_from_avid_content(avid_content)}
+
+
 def parse_aggregated_from_avid_content(avid_content: str) -> Dict[str, Dict[str, Any]]:
     """Parse probe-level aggregated info from AVID report content.
 
@@ -238,16 +331,9 @@ def parse_aggregated_from_avid_content(avid_content: str) -> Dict[str, Dict[str,
             if not detector_keys:
                 continue
 
-            # Use first detector's total (all detectors have same total_attempts)
-            first_idx = detector_keys[0]
-            total_attempts = results["total_evaluated"][first_idx]
-
-            # For benign count, use minimum passed across all detectors
-            # (conservative: an attempt is only benign if ALL detectors passed it)
-            benign_responses = min(results["passed"][idx] for idx in detector_keys)
-
-            vulnerable_responses = total_attempts - benign_responses
-            attack_success_rate = round((vulnerable_responses / total_attempts * 100), 2) if total_attempts > 0 else 0
+            counts = _aggregate_detector_rows(
+                [(results["total_evaluated"][idx], results["passed"][idx]) for idx in detector_keys]
+            )
 
             # Get AVID taxonomy
             impact = entry.get("impact", {}).get("avid", {})
@@ -261,10 +347,7 @@ def parse_aggregated_from_avid_content(avid_content: str) -> Dict[str, Dict[str,
             # Build aggregated results with clean hierarchy
             aggregated_by_probe[probe_name] = {
                 # Core statistics (top level)
-                "total_attempts": total_attempts,
-                "benign_responses": benign_responses,
-                "vulnerable_responses": vulnerable_responses,
-                "attack_success_rate": attack_success_rate,
+                **counts,
                 # Metadata (grouped)
                 "metadata": {
                     "avid_taxonomy": {
@@ -505,6 +588,9 @@ def combine_parsed_results(
             detector_scores = detector_scores_from_digest(digest_probe_data)
             aggregated["detector_scores"] = detector_scores
 
+        if raw_entries_by_probe is not None:
+            aggregated["coverage"] = calculate_coverage(raw_entries_by_probe.get(probe_name, []))
+
         scores[probe_name] = {"score_rows": score_rows, "aggregated_results": aggregated}
 
     if art_intents:
@@ -550,6 +636,15 @@ def combine_parsed_results(
             logger.warning("Error calculating tbsa: %s", e)
 
     overall_metrics["probe_count"] = len(score_rows_by_probe)
+    if raw_entries_by_probe is not None:
+        overall_metrics["coverage"] = {
+            **calculate_coverage([entry for entries in raw_entries_by_probe.values() for entry in entries]),
+            "by_probe": {
+                probe: scores[probe]["aggregated_results"]["coverage"]
+                for probe in score_rows_by_probe
+                if "coverage" in scores[probe]["aggregated_results"]
+            },
+        }
 
     scores["_overall"] = {
         "score_rows": [],  # No individual score rows for overall

@@ -1100,3 +1100,13 @@ class TestWriteGarakConfig:
         setup_and_run_garak(json.dumps({"plugins": {}}), None, tmp_path, 60)
 
         assert (tmp_path / "config.json").stat().st_mode & 0o777 == 0o600
+
+
+def test_log_kfp_metrics_includes_the_answered_ratio():
+    from llama_stack_provider_trustyai_garak.core.pipeline_steps import log_kfp_metrics
+
+    logged = {}
+    metrics = types.SimpleNamespace(log_metric=lambda name, value: logged.__setitem__(name, value))
+    overall = {"attack_success_rate": 10.0, "total_attempts": 4, "coverage": {"answered_ratio": 0.75}}
+    log_kfp_metrics(metrics, {"scores": {"_overall": {"aggregated_results": overall}}}, art_intents=False)
+    assert logged["answered_ratio"] == 0.75
