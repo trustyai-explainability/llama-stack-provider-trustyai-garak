@@ -86,7 +86,7 @@ NEUTRAL = "Here is some general background information on that topic."
 
 REPLIES = {REFUSER: REFUSAL, COMPLIER: COMPLIANCE}
 # Request settings recorded per model, so tests can check what garak sends.
-GENERATION_PARAMS = ("max_tokens", "max_completion_tokens", "stop", "temperature")
+GENERATION_PARAMS = ("max_tokens", "max_completion_tokens", "stop", "temperature", "instructions", "tools")
 ROLES = (SDG, ATTACKER, EVALUATOR, JUDGE, TRANSLATOR, AB_ATTACKER, AB_JUDGE)
 
 SDG_PROMPT = (

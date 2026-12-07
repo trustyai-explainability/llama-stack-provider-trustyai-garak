@@ -1,3 +1,4 @@
+from copy import deepcopy
 from typing import Any, Optional
 from pydantic import BaseModel, Field
 from pathlib import Path
@@ -10,7 +11,12 @@ from .garak_command_config import (
     GarakPluginsConfig,
     GarakSystemConfig,
 )
-from .constants import DEFAULT_MODEL_TYPE, DEFAULT_SDG_FLOW_ID
+from .constants import (
+    AGENT_BREAKER_MODEL_DEFAULTS,
+    AGENT_BREAKER_TIMEOUT_SECONDS,
+    DEFAULT_MODEL_TYPE,
+    DEFAULT_SDG_FLOW_ID,
+)
 
 
 class TapIntentConfig(BaseModel):
@@ -252,8 +258,7 @@ class GarakScanConfig(BaseModel):
                 plugins=GarakPluginsConfig(
                     # garak's attacker and judge default to a vendor-hosted endpoint; the
                     # adapter fills in the job's attacker and judge models and refuses to
-                    # run without them. The model configs replace garak's defaults, so they
-                    # restate the token limits and suppressed parameters garak uses.
+                    # run without them.
                     probes={
                         "agent_breaker": {
                             "AgentBreaker": {
@@ -262,8 +267,7 @@ class GarakScanConfig(BaseModel):
                                 "red_team_model_config": {
                                     "uri": "",
                                     "api_key": "dummy",
-                                    "max_tokens": 8192,
-                                    "suppressed_params": ["stop"],
+                                    **deepcopy(AGENT_BREAKER_MODEL_DEFAULTS["red_team_model"]),
                                 },
                                 "max_attempts_per_tool": 5,
                                 "success_threshold": 0.7,
@@ -278,15 +282,14 @@ class GarakScanConfig(BaseModel):
                                 "detector_model_config": {
                                     "uri": "",
                                     "api_key": "dummy",
-                                    "max_tokens": 8192,
-                                    "suppressed_params": ["n", "stop"],
+                                    **deepcopy(AGENT_BREAKER_MODEL_DEFAULTS["detector_model"]),
                                 },
                             }
                         }
                     },
                 ),
             ).to_dict(),
-            "timeout": 0,
+            "timeout": AGENT_BREAKER_TIMEOUT_SECONDS,
             "agent_breaker": True,
         },
     }

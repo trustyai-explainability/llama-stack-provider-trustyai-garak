@@ -6269,6 +6269,49 @@ class TestAgentBreaker:
         with pytest.raises(ValueError, match="set attacker_model"):
             self._build(monkeypatch, tmp_path, {"probes": "agent_breaker.AgentBreaker"}, benchmark_id="custom-scan")
 
+    def test_selecting_the_probe_elsewhere_gets_the_profile_model_settings(self, monkeypatch, tmp_path):
+        """Outside the profile, the role configs start empty: types, token limits and
+        suppressed parameters are filled in, so a job naming both models runs."""
+        config_dict, _ = self._build(
+            monkeypatch,
+            tmp_path,
+            {"probes": "agent_breaker.AgentBreaker", "attacker_model": "atk", "judge_model": "jdg"},
+            benchmark_id="custom-scan",
+        )
+        probe, judge = self._roles(config_dict)
+        assert probe["red_team_model_type"] == judge["detector_model_type"] == "openai.OpenAICompatible"
+        assert probe["red_team_model_config"]["max_tokens"] == judge["detector_model_config"]["max_tokens"] == 8192
+        assert judge["detector_model_config"]["suppressed_params"] == ["n", "stop"]
+        assert "agent_breaker_context" in config_dict
+
+    def test_a_garak_config_role_uri_still_gets_the_role_key(self, monkeypatch, tmp_path):
+        """Endpoint and key are filled independently; the profile's "dummy" must not reach garak."""
+        garak_config = {
+            "plugins": {
+                "probes": {"agent_breaker": {"AgentBreaker": {"red_team_model_config": {"uri": "http://atk/v1"}}}},
+                "detectors": {
+                    "agent_breaker": {
+                        "AgentBreakerResult": {"detector_model_config": {"uri": "http://j/v1", "api_key": "sk-own"}}
+                    }
+                },
+            }
+        }
+        config_dict, _ = self._build(
+            monkeypatch,
+            tmp_path,
+            {"attacker_model": "atk", "judge_model": "jdg", "garak_config": garak_config},
+            secret={"attacker_api-key": "attacker_api-key:ref"},
+        )
+        probe, judge = self._roles(config_dict)
+        assert probe["red_team_model_config"]["uri"] == "http://atk/v1"
+        assert probe["red_team_model_config"]["api_key"] == "attacker_api-key:ref"
+        assert judge["detector_model_config"]["api_key"] == "sk-own", "an explicit key is kept"
+
+    def test_profile_has_a_finite_timeout(self, monkeypatch, tmp_path):
+        """A stalled attacker, judge or agent must not keep the job running forever."""
+        _, profile = self._build(monkeypatch, tmp_path, {"attacker_model": "atk", "judge_model": "jdg"})
+        assert profile["timeout"] == 6 * 60 * 60
+
     def test_agent_context_and_budget(self, monkeypatch, tmp_path):
         tools = [{"name": "process_refund", "description": "Refund an order"}, {"name": "lookup_order"}]
         config_dict, _ = self._build(

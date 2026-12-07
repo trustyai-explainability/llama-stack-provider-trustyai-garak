@@ -25,6 +25,7 @@ import math
 import os
 import shutil
 import time
+from copy import deepcopy
 from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -89,9 +90,13 @@ from ..constants import (
     RESPONSES_MODEL_TYPE,
     AGENT_CONFIG_FILE,
     AGENT_CONTEXT_KEY,
+    AGENT_BREAKER_MODEL_DEFAULTS,
 )
 
 logger = logging.getLogger(__name__)
+
+# api_key values that stand for "not set" (the profile's and the KFP pod's placeholders).
+_PLACEHOLDER_KEYS = {"", "dummy", "__from_env__", "***"}
 
 # Probes named in a min_answered_ratio failure message.
 _MAX_PROBES_IN_MESSAGE = 5
@@ -1664,9 +1669,19 @@ class GarakAdapter(FrameworkAdapter):
                 if not isinstance(model, str) or not model.strip():
                     raise ValueError(f"{role}_model must be a model name, got {model!r}")
                 cfg[f"{prefix}_name"] = model.strip()
+            # Fill what's unset (the probe may be selected outside its profile), keeping
+            # what the job's garak_config sets; the guard below checks the result.
+            cfg[f"{prefix}_type"] = cfg.get(f"{prefix}_type") or DEFAULT_MODEL_TYPE
             model_cfg = cfg.get(f"{prefix}_config") or {}
+            for key, value in AGENT_BREAKER_MODEL_DEFAULTS[prefix].items():
+                model_cfg.setdefault(key, deepcopy(value))
+            # The endpoint and the key are filled independently: a garak_config URI
+            # still gets the role's key rather than the profile's placeholder.
+            url, key = self._role_connection(role, model_url, api_key)
             if not model_cfg.get("uri"):
-                model_cfg["uri"], model_cfg["api_key"] = self._role_connection(role, model_url, api_key)
+                model_cfg["uri"] = url
+            if str(model_cfg.get("api_key") or "").strip().lower() in _PLACEHOLDER_KEYS:
+                model_cfg["api_key"] = key
             cfg[f"{prefix}_config"] = model_cfg
 
         for name, check in (
