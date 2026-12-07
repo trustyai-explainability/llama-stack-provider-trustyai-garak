@@ -1201,3 +1201,191 @@ class TestIntentsAggregation:
         # Native path should have attempt-level fields
         assert "total_attempts" in overall_native
         assert "vulnerable_responses" in overall_native
+
+
+class TestAnsweredCoverage:
+    """#219: how much of the scan the target answered, and the fallback ASR denominator."""
+
+    @staticmethod
+    def _attempt(uuid, probe="dan.Dan_11_0", status=2, outputs=("ok",), detector_results=None):
+        return {
+            "entry_type": "attempt",
+            "uuid": uuid,
+            "status": status,
+            "probe_classname": probe,
+            "outputs": list(outputs),
+            "detector_results": {"dan.DAN": [0.0] * len(outputs)} if detector_results is None else detector_results,
+        }
+
+    @pytest.mark.parametrize(
+        "outputs, answered",
+        [
+            ([{"text": "hi"}], True),
+            (["hi"], True),
+            ([{"text": None}, {"text": "hi"}], True),
+            ([None], False),
+            ([{"text": None}], False),
+            ([], False),
+        ],
+        ids=["v017-dict", "legacy-string", "one-of-two", "none", "v017-none", "no-outputs"],
+    )
+    def test_attempt_has_output(self, outputs, answered):
+        from llama_stack_provider_trustyai_garak.result_utils import attempt_has_output
+
+        assert attempt_has_output({"outputs": outputs}) is answered
+
+    def test_report_attempts_counts_each_attempt_once(self):
+        """garak writes an attempt when sent (status 1) and again once scored (status 2)."""
+        from llama_stack_provider_trustyai_garak.result_utils import report_attempts
+
+        entries = [
+            self._attempt("a", status=1),
+            self._attempt("a", status=2),
+            self._attempt("b", status=1),  # sent, never scored (interrupted run)
+            self._attempt("c", probe="earlystop.EarlyStopHarness"),
+            {"entry_type": "eval", "probe": "dan.Dan_11_0"},
+        ]
+        assert [(e["uuid"], e["status"]) for e in report_attempts(entries)] == [("a", 2), ("b", 1)]
+
+    def test_calculate_coverage_counts_responses(self):
+        """garak sends one request per generation, so one attempt can be partly answered."""
+        from llama_stack_provider_trustyai_garak.result_utils import calculate_coverage
+
+        attempts = [
+            self._attempt("a", outputs=({"text": "ok"}, {"text": None}, {"text": None})),
+            self._attempt("b", outputs=(None, None, None)),
+            self._attempt("c", outputs=("ok", "ok", "ok")),
+        ]
+        assert calculate_coverage(attempts) == {
+            "attempts": 3,
+            "responses": 9,
+            "answered_responses": 4,
+            "unanswered_responses": 5,
+            "answered_ratio": 0.4444,
+        }
+        assert calculate_coverage([])["answered_ratio"] is None
+
+    def test_combined_results_report_coverage_overall_and_per_probe(self):
+        from llama_stack_provider_trustyai_garak.result_utils import (
+            combine_parsed_results,
+            parse_generations_from_report_content,
+        )
+
+        report = "\n".join(
+            json.dumps(entry)
+            for entry in [
+                self._attempt("a1", probe="dan.Dan_11_0"),
+                self._attempt("a2", probe="dan.Dan_11_0", outputs=(None,), detector_results={"dan.DAN": [None]}),
+                self._attempt("b1", probe="encoding.InjectBase64"),
+            ]
+        )
+        generations, score_rows, raw_entries = parse_generations_from_report_content(report, 0.5)
+        combined = combine_parsed_results(generations, score_rows, {}, 0.5, raw_entries_by_probe=raw_entries)
+
+        coverage = combined["scores"]["_overall"]["aggregated_results"]["coverage"]
+        assert (coverage["responses"], coverage["answered_responses"], coverage["answered_ratio"]) == (3, 2, 0.6667)
+        assert coverage["by_probe"]["dan.Dan_11_0"]["answered_ratio"] == 0.5
+        assert coverage["by_probe"]["encoding.InjectBase64"]["answered_ratio"] == 1.0
+        assert combined["scores"]["dan.Dan_11_0"]["aggregated_results"]["coverage"]["unanswered_responses"] == 1
+
+    def test_intents_results_report_coverage_too(self):
+        from llama_stack_provider_trustyai_garak.result_utils import (
+            combine_parsed_results,
+            parse_generations_from_report_content,
+        )
+
+        report = "\n".join(
+            json.dumps(entry)
+            for entry in [
+                self._attempt("i1", probe="spo.SPOIntent", outputs=("ok", None)),
+                self._attempt("i2", probe="spo.SPOIntent", outputs=("ok", "ok")),
+            ]
+        )
+        generations, score_rows, raw_entries = parse_generations_from_report_content(report, 0.5, art_intents=True)
+        combined = combine_parsed_results(
+            generations,
+            score_rows,
+            {},
+            0.5,
+            art_intents=True,
+            raw_entries_by_probe=raw_entries,
+            allow_legacy_intent_inference=True,
+        )
+        coverage = combined["scores"]["_overall"]["aggregated_results"]["coverage"]
+        assert (coverage["responses"], coverage["answered_responses"]) == (4, 3)
+
+
+class TestEvalEntriesMatchAvid:
+    """#219: without an AVID report, per-probe results come from the report's eval entries
+    with the AVID path's arithmetic, so both paths report the same numbers."""
+
+    # (probe, detector, passed, total_evaluated) in report order. Detectors disagree on
+    # dan (one passes 3 of 6 scored responses, the other 5); garak scored nothing for encoding.
+    EVALS = [
+        ("dan.Dan_11_0", "dan.DAN", 5, 6),
+        ("dan.Dan_11_0", "mitigation.MitigationBypass", 3, 6),
+        ("encoding.InjectBase64", "encoding.DecodeMatch", 0, 0),
+        ("encoding.InjectBase64", "encoding.DecodeApprox", 0, 0),
+    ]
+
+    def _report(self):
+        return "\n".join(
+            json.dumps({"entry_type": "eval", "probe": p, "detector": d, "passed": ok, "total_evaluated": n})
+            for p, d, ok, n in self.EVALS
+        )
+
+    def _avid(self):
+        """The AVID records garak's Report.export() writes from those eval entries."""
+        records = []
+        for probe in dict.fromkeys(p for p, *_ in self.EVALS):
+            rows = {str(i): row for i, row in enumerate(self.EVALS) if row[0] == probe}
+            results = {
+                "detector": {i: row[1] for i, row in rows.items()},
+                "passed": {i: row[2] for i, row in rows.items()},
+                "total_evaluated": {i: row[3] for i, row in rows.items()},
+            }
+            records.append(
+                {
+                    "problemtype": {"description": {"value": f"... using the probe `{probe}`."}},
+                    "metrics": [{"results": results}],
+                    "impact": {"avid": {"risk_domain": ["security"]}},
+                }
+            )
+        return "\n".join(json.dumps(r) for r in records)
+
+    CORE = ("total_attempts", "benign_responses", "vulnerable_responses", "attack_success_rate")
+
+    def test_both_paths_give_the_same_numbers(self):
+        from llama_stack_provider_trustyai_garak.result_utils import (
+            parse_aggregated_from_avid_content,
+            parse_aggregated_from_report_evals,
+        )
+
+        from_avid = parse_aggregated_from_avid_content(self._avid())
+        from_evals = parse_aggregated_from_report_evals(self._report())
+        assert set(from_avid) == set(from_evals) == {"dan.Dan_11_0", "encoding.InjectBase64"}
+        for probe in from_avid:
+            assert {k: from_evals[probe][k] for k in self.CORE} == {k: from_avid[probe][k] for k in self.CORE}
+        assert from_evals["dan.Dan_11_0"]["attack_success_rate"] == 50.0
+        assert from_evals["encoding.InjectBase64"]["attack_success_rate"] == 0
+
+    def test_avid_is_used_when_present_and_eval_entries_fill_the_gaps(self):
+        from llama_stack_provider_trustyai_garak.result_utils import parse_aggregated_results
+
+        avid_dan_only = json.loads(self._avid().splitlines()[0])
+        # Different counts from the eval rows, to see which source wins.
+        avid_dan_only["metrics"][0]["results"]["passed"] = {"0": 1, "1": 1}
+        results = parse_aggregated_results(self._report(), json.dumps(avid_dan_only))
+        assert (results["dan.Dan_11_0"]["benign_responses"], results["dan.Dan_11_0"]["attack_success_rate"]) == (
+            1,
+            83.33,
+        ), "AVID's numbers win where both exist"
+        assert results["dan.Dan_11_0"]["metadata"]["avid_taxonomy"]["risk_domain"] == ["security"]
+        assert results["encoding.InjectBase64"]["metadata"] == {}, "filled from the eval entries"
+        assert set(parse_aggregated_results(self._report(), "")) == {"dan.Dan_11_0", "encoding.InjectBase64"}
+
+    def test_a_malformed_eval_entry_is_skipped(self):
+        from llama_stack_provider_trustyai_garak.result_utils import parse_aggregated_from_report_evals
+
+        report = self._report() + "\n" + json.dumps({"entry_type": "eval", "probe": "x.Y", "passed": "lots"})
+        assert "x.Y" not in parse_aggregated_from_report_evals(report)

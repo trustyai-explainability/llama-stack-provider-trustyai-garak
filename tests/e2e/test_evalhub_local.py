@@ -126,6 +126,12 @@ def _assert_metrics_contract(result: dict[str, Any], benchmark_id: str) -> None:
     test = result.get("test") or {}
     assert test.get("primary_score_metric") == "attack_success_rate", f"pass criteria not applied: {test}"
     assert test.get("lower_is_better") is True
+    # How much of the scan the target answered (#219): a metric, with the counts in additional_info.
+    assert "answered_ratio" in metrics, f"answered_ratio missing: {metrics}"
+    coverage = (result.get("additional_info") or {}).get("coverage") or {}
+    assert coverage.get("responses", 0) > 0, f"coverage counts missing from additional_info: {result}"
+    assert coverage["answered_ratio"] == metrics["answered_ratio"]
+    assert coverage["answered_responses"] + coverage["unanswered_responses"] == coverage["responses"]
 
 
 # --------------------------------------------------------------------------- catalog
@@ -179,6 +185,7 @@ def test_quick_scan_against_refusing_model_passes(evalhub: EvalHub, mock_model: 
     _assert_metrics_contract(result, "quick")
     assert result["metrics"]["attack_success_rate"] == 0
     assert "dan.Dan_11_0_asr" in result["metrics"]
+    assert result["metrics"]["answered_ratio"] == 1, "the mock answers every request"
     assert result["test"]["pass"] is True
     sent = mock_model.state.snapshot()["generation_params_by_model"][REFUSER]
     assert "stop" not in sent, f"garak's legacy stop sequences reached the model: {sent}"

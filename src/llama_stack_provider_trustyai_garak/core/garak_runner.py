@@ -14,6 +14,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 import re
 
+from ..result_utils import attempt_has_output
+
 logger = logging.getLogger(__name__)
 _STDERR_WARNING_PATTERN = re.compile(
     r"(?:\berror\b|\bexception\b|\btraceback\b|\bfailed\b|\bfatal\b|\bwarn(?:ing)?\b|⚠)",
@@ -167,7 +169,7 @@ def _incomplete_scan_reason(report_jsonl: Path) -> str | None:
                     continue
                 if entry_type == "attempt":
                     attempts += 1
-                    if _has_output(entry):
+                    if attempt_has_output(entry):
                         answered += 1
                 elif entry_type in _COMPLETION_ENTRY_TYPES:
                     finished = True
@@ -183,21 +185,6 @@ def _incomplete_scan_reason(report_jsonl: Path) -> str | None:
             "every request to the model failed"
         )
     return None
-
-
-def _has_output(attempt: dict) -> bool:
-    """Whether a report attempt carries at least one response from the target.
-
-    garak records a failed generation as a ``None`` output (0.17 writes outputs as
-    message dicts, ``{"text": ...}``; older versions as plain strings).
-    """
-    for output in attempt.get("outputs") or []:
-        if isinstance(output, dict):
-            if output.get("text") is not None:
-                return True
-        elif output is not None:
-            return True
-    return False
 
 
 def target_max_tokens(garak_config: dict) -> int | None:
