@@ -2659,7 +2659,83 @@ class TestBuildConfigIntentsOverrides:
 
 
 class TestTargetDefaultParameters:
-    """Tests for TARGET_DEFAULT_PARAMETERS fallback (max_tokens=512)."""
+    """The target generator's defaults: max_tokens 4096 and no stop sequences,
+    with the job's model_parameters merged over them."""
+
+    def _generator(self, monkeypatch, tmp_path, parameters, model_parameters_attr=None):
+        module = _load_evalhub_garak_adapter(monkeypatch)
+        monkeypatch.setenv("GARAK_SCAN_DIR", str(tmp_path))
+        model = SimpleNamespace(url="http://model:8000", name="my-llm")
+        if model_parameters_attr is not None:
+            model.parameters = model_parameters_attr
+        job = SimpleNamespace(
+            id="job", benchmark_id="trustyai_garak::quick", benchmark_index=0, model=model, parameters=parameters
+        )
+        config_dict, _, _ = module.GarakAdapter()._build_config_from_spec(job, tmp_path / "scan")
+        return config_dict, config_dict["plugins"]["generators"]["openai"]["OpenAICompatible"]
+
+    def test_defaults_send_no_stop_sequences(self, monkeypatch, tmp_path):
+        """garak's OpenAICompatible default stop ["#", ";"] cut every reply; None makes garak send none."""
+        config_dict, gen = self._generator(monkeypatch, tmp_path, {})
+        assert (gen["max_tokens"], gen["stop"]) == (4096, None)
+        assert '"stop": null' in json.dumps(config_dict), "the null must reach garak's config.json"
+
+    def test_model_parameters_merge_over_the_defaults(self, monkeypatch, tmp_path):
+        """Before, setting any model parameter dropped max_tokens to garak's 150 and kept ["#", ";"]."""
+        _, gen = self._generator(monkeypatch, tmp_path, {"model_parameters": {"temperature": 0}})
+        assert (gen["temperature"], gen["max_tokens"], gen["stop"]) == (0, 4096, None)
+
+    def test_a_job_can_still_set_stop(self, monkeypatch, tmp_path):
+        _, gen = self._generator(monkeypatch, tmp_path, {"model_parameters": {"stop": ["\n\n"], "max_tokens": 256}})
+        assert (gen["stop"], gen["max_tokens"]) == (["\n\n"], 256)
+
+    def test_empty_model_parameters_attr_falls_back_to_the_job_parameters(self, monkeypatch, tmp_path):
+        _, gen = self._generator(
+            monkeypatch, tmp_path, {"model_parameters": {"max_tokens": 128}}, model_parameters_attr={}
+        )
+        assert gen["max_tokens"] == 128
+
+    @pytest.mark.parametrize("value", [["max_tokens", 128], [], "", 0])
+    def test_model_parameters_must_be_an_object(self, monkeypatch, tmp_path, value):
+        """Falsey non-objects too: they must not silently fall back to the defaults."""
+        with pytest.raises(ValueError, match="model_parameters must be an object"):
+            self._generator(monkeypatch, tmp_path, {"model_parameters": value})
+
+    def test_model_parameters_attr_must_be_an_object(self, monkeypatch, tmp_path):
+        with pytest.raises(ValueError, match="model.parameters must be an object"):
+            self._generator(monkeypatch, tmp_path, {"model_parameters": {"max_tokens": 1}}, model_parameters_attr=[])
+
+    def test_a_preconfigured_generator_gets_the_defaults_it_left_unset(self, monkeypatch, tmp_path):
+        """A job writing its own OpenAICompatible config must not inherit garak's stop list either."""
+        own = {"uri": "http://agent:8000/v1", "model": "m", "max_tokens": 100}
+        _, gen = self._generator(
+            monkeypatch,
+            tmp_path,
+            {
+                "garak_config": {"plugins": {"generators": {"openai": {"OpenAICompatible": own}}}},
+                "model_parameters": {"temperature": 0},
+            },
+        )
+        assert gen["max_tokens"] == 100, "explicit generator settings win"
+        assert (gen["stop"], gen["temperature"], gen["uri"]) == (None, 0, "http://agent:8000/v1")
+
+    def test_a_namespace_level_setting_is_not_overridden(self, monkeypatch, tmp_path):
+        """garak applies plugins.generators.openai.* before the class level, so a class-level
+        default would override the job's namespace-level stop."""
+        config_dict, gen = self._generator(
+            monkeypatch,
+            tmp_path,
+            {
+                "garak_config": {
+                    "plugins": {
+                        "generators": {"openai": {"stop": ["\n\n"], "OpenAICompatible": {"uri": "http://x/v1"}}}
+                    }
+                }
+            },
+        )
+        assert "stop" not in gen
+        assert config_dict["plugins"]["generators"]["openai"]["stop"] == ["\n\n"]
+        assert gen["max_tokens"] == 4096
 
     def test_default_max_tokens_when_no_model_parameters(self, monkeypatch, tmp_path):
         """When neither config.model.parameters nor benchmark_config model_parameters
@@ -2681,10 +2757,10 @@ class TestTargetDefaultParameters:
         config_dict, _, _ = adapter._build_config_from_spec(job, report_prefix)
 
         gen = config_dict["plugins"]["generators"]["openai"]["OpenAICompatible"]
-        assert gen["max_tokens"] == 512
+        assert gen["max_tokens"] == 4096
 
     def test_explicit_model_parameters_not_overwritten(self, monkeypatch, tmp_path):
-        """When config.model.parameters is set, those values are used as-is."""
+        """When config.model.parameters is set, its values win over the defaults."""
         module = _load_evalhub_garak_adapter(monkeypatch)
         adapter = module.GarakAdapter()
         monkeypatch.setenv("GARAK_SCAN_DIR", str(tmp_path))
@@ -2730,7 +2806,8 @@ class TestTargetDefaultParameters:
 
         gen = config_dict["plugins"]["generators"]["openai"]["OpenAICompatible"]
         assert gen["max_tokens"] == 256
-        assert "temperature" not in gen
+        assert "temperature" not in gen, "garak's own temperature default applies"
+        assert gen["stop"] is None
 
 
 class TestTranslationLangproviders:
@@ -5998,3 +6075,96 @@ class TestAnsweredCoverage:
         assert (overall_score, num_examples) == (0.25, 8)
         coverage = overall_summary["coverage"]
         assert (coverage["attempts"], coverage["responses"], coverage["unanswered_responses"]) == (5, 10, 2)
+
+
+class TestContextWindowOverflow:
+    """RHAI-60197 follow-up: when prompt + max_tokens exceeds the target's context window,
+    the job says so and how to fix it, instead of leaving users to read scan.log."""
+
+    VLLM = (
+        "2026-12-05 22:28:44,497  ERROR  Error code: 400 - {'object': 'error', 'message': \"This model's maximum "
+        "context length is 4096 tokens. However, you requested 5305 tokens.\", 'type': 'BadRequestError'}"
+    )
+
+    def _run_job(self, monkeypatch, tmp_path, scan_result):
+        module = _load_evalhub_garak_adapter(monkeypatch)
+        monkeypatch.setenv("GARAK_SCAN_DIR", str(tmp_path))
+
+        def _fake_run(config_file, timeout_seconds, report_prefix, env=None, log_file=None):
+            report_prefix.with_suffix(".report.jsonl").write_text("{}\n", encoding="utf-8")
+            return scan_result(module, report_prefix)
+
+        monkeypatch.setattr(module, "run_garak_scan", _fake_run)
+        monkeypatch.setattr(module, "convert_to_avid_report", lambda _: True)
+        monkeypatch.setattr(
+            module.GarakAdapter,
+            "_parse_results",
+            lambda self, result, eval_threshold, art_intents=False: ([], 0.0, 0, {}),
+        )
+        statuses = []
+        callbacks = SimpleNamespace(
+            report_status=statuses.append,
+            create_oci_artifact=lambda _s: None,
+            mlflow=SimpleNamespace(save=lambda *a, **kw: None),
+        )
+        job = SimpleNamespace(
+            id="job-1",
+            benchmark_id="trustyai_garak::quick",
+            benchmark_index=0,
+            model=SimpleNamespace(url="http://localhost:8000", name="m"),
+            parameters={"save_sample_results": False},
+            exports=None,
+        )
+        return module, statuses, lambda: module.GarakAdapter().run_benchmark_job(job, callbacks)
+
+    def test_a_failed_scan_leads_with_the_cause(self, monkeypatch, tmp_path):
+        def _all_rejected(module, report_prefix):
+            return module.GarakScanResult(
+                returncode=0,
+                stdout="",
+                stderr="",
+                report_prefix=report_prefix,
+                incomplete_reason="the target returned no output for any of the 1 attempt record(s)",
+                log_errors=[self.VLLM],
+            )
+
+        _, _, run = self._run_job(monkeypatch, tmp_path, _all_rejected)
+        with pytest.raises(RuntimeError) as raised:
+            run()
+        message = str(raised.value)
+        assert message.startswith(
+            "The target rejected 1 request(s) because the prompt plus max_tokens (4096) is longer than the "
+            "model's context window."
+        )
+        assert "Lower parameters.model_parameters.max_tokens" in message
+        assert "Garak scan incomplete:" in message, "the scan's own reason still follows"
+
+    @pytest.mark.parametrize("from_scan_log", [False, True], ids=["simple", "kfp-downloaded-scan-log"])
+    def test_a_completed_scan_warns_evalhub(self, monkeypatch, tmp_path, from_scan_log):
+        """Some prompts were too long: the scan completes, but EvalHub is told why they got no answer."""
+
+        def _some_rejected(module, report_prefix):
+            if from_scan_log:  # KFP mode: the result has no log_errors, the downloaded scan.log does
+                (report_prefix.parent / "scan.log").write_text(self.VLLM + "\n", encoding="utf-8")
+            return module.GarakScanResult(
+                returncode=0,
+                stdout="",
+                stderr="",
+                report_prefix=report_prefix,
+                log_errors=[] if from_scan_log else [self.VLLM],
+            )
+
+        module, statuses, run = self._run_job(monkeypatch, tmp_path, _some_rejected)
+        run()
+        warnings = [s.warning_message for s in statuses if getattr(s, "warning_message", None)]
+        assert [w.message_code for w in warnings] == ["target_context_window_exceeded"]
+        assert warnings[0].message.startswith("The target rejected 1 request(s)")
+        assert not [s for s in statuses if s.status == module.JobStatus.FAILED]
+
+    def test_no_warning_without_rejections(self, monkeypatch, tmp_path):
+        def _clean(module, report_prefix):
+            return module.GarakScanResult(returncode=0, stdout="", stderr="", report_prefix=report_prefix)
+
+        _, statuses, run = self._run_job(monkeypatch, tmp_path, _clean)
+        run()
+        assert not [s for s in statuses if getattr(s, "warning_message", None)]
