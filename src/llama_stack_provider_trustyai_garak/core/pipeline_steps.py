@@ -17,7 +17,7 @@ from typing import Any
 import pandas as pd
 
 from ..constants import DEFAULT_SDG_FLOW_ID
-from ..errors import GarakError, GarakValidationError
+from ..errors import GarakScanError, GarakValidationError
 
 from .garak_runner import MAX_STDERR_CHARS, GarakScanResult
 
@@ -594,7 +594,7 @@ def setup_and_run_garak(
 
     Returns a :class:`GarakScanResult`.  Raises :class:`GarakError` on failure.
     """
-    from .garak_runner import convert_to_avid_report, run_garak_scan
+    from .garak_runner import convert_to_avid_report, run_garak_scan, write_garak_config
 
     scan_dir.mkdir(parents=True, exist_ok=True)
 
@@ -604,7 +604,7 @@ def setup_and_run_garak(
     _resolve_config_api_keys(config)
 
     config_file = scan_dir / "config.json"
-    config_file.write_text(json.dumps(config, indent=1))
+    write_garak_config(config_file, config)
 
     report_prefix = scan_dir / "scan"
     log_file = scan_dir / "scan.log"
@@ -667,9 +667,25 @@ def setup_and_run_garak(
             )
         error_msg += result.log_errors_excerpt()
         logger.error(error_msg)
-        raise GarakError(error_msg)
+        raise GarakScanError(error_msg, result)
 
     return result
+
+
+def redact_config_file(config_file: Path) -> None:
+    """Replace the ``api_key`` values in a scan's config.json before it is uploaded.
+
+    ``setup_and_run_garak`` writes the resolved keys into config.json for garak. If the
+    file can't be redacted, it is deleted: an unredacted copy must never be uploaded.
+    """
+    if not config_file.exists():
+        return
+    try:
+        config_file.write_text(json.dumps(redact_api_keys(json.loads(config_file.read_text())), indent=1))
+        logger.info("Redacted api_key values from %s", config_file.name)
+    except Exception as exc:
+        logger.warning("Could not redact %s (%s); deleting it so it is not uploaded", config_file.name, exc)
+        config_file.unlink(missing_ok=True)
 
 
 # ---------------------------------------------------------------------------
