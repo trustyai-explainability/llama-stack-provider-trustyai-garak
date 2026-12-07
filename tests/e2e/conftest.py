@@ -173,7 +173,7 @@ def model_secret_dir(tmp_path_factory: pytest.TempPathFactory) -> Path:
 
 
 # Benchmarks with their own tests in test_evalhub_local.py; every other benchmark is swept.
-DEDICATED_BENCHMARKS = {"quick", "intents"}
+DEDICATED_BENCHMARKS = {"quick", "intents", "agent_breaker"}
 _PROFILE_PREFIX = "trustyai_garak::"
 
 

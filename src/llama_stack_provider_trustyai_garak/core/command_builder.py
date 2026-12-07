@@ -18,6 +18,7 @@ def build_generator_options(
     model_name: str,
     api_key: str = "DUMMY",
     extra_params: dict[str, Any] | None = None,
+    generator_class: str = "OpenAICompatible",
 ) -> dict[str, Any]:
     """Build generator options for OpenAI-compatible endpoints.
 
@@ -26,13 +27,15 @@ def build_generator_options(
         model_name: The model name/identifier
         api_key: API key for authentication (default: "DUMMY" for local endpoints)
         extra_params: Additional parameters (temperature, max_tokens, etc.)
+        generator_class: The class in garak's ``openai`` generator module, e.g.
+            ``OpenAIResponsesGenerator`` for an agent behind the Responses API
 
     Returns:
         Generator options dict for garak's --generator_options flag
     """
     options = {
         "openai": {
-            "OpenAICompatible": {
+            generator_class: {
                 "uri": model_endpoint,
                 "model": model_name,
                 "api_key": api_key,
@@ -41,7 +44,7 @@ def build_generator_options(
     }
 
     if extra_params:
-        options["openai"]["OpenAICompatible"].update(extra_params)
+        options["openai"][generator_class].update(extra_params)
 
     return options
 

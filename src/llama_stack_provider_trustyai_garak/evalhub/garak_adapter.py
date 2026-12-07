@@ -85,6 +85,10 @@ from ..constants import (
     DEFAULT_SDG_NUM_SAMPLES,
     DEFAULT_SDG_MAX_TOKENS,
     TARGET_DEFAULT_PARAMETERS,
+    BUILT_TARGET_TYPES,
+    RESPONSES_MODEL_TYPE,
+    AGENT_CONFIG_FILE,
+    AGENT_CONTEXT_KEY,
 )
 
 logger = logging.getLogger(__name__)
@@ -211,6 +215,13 @@ class GarakAdapter(FrameworkAdapter):
                 context_window = result.context_window_message(target_max_tokens(garak_config_dict))
                 if context_window:
                     error_msg = f"{context_window}\n{error_msg}"
+                # AgentBreaker makes no attempts when it has no tools: say so rather than
+                # leave "no attempts" unexplained.
+                if any("No tools found" in line for line in result.log_errors):
+                    error_msg = (
+                        "AgentBreaker found no tools to attack: the job set no agent_tools and the agent "
+                        f"listed none when asked. Set agent_tools to the agent's tools.\n{error_msg}"
+                    )
 
                 callbacks.report_status(
                     JobStatusUpdate(
@@ -499,10 +510,13 @@ class GarakAdapter(FrameworkAdapter):
 
         callbacks.report_status(JobStatusUpdate(status=JobStatus.RUNNING, phase=JobPhase.LOADING_DATA))
 
+        from ..core.pipeline_steps import write_agent_context
+
+        garak_config_dict = dict(garak_config_dict)
+        env: dict[str, str] = write_agent_context(garak_config_dict, scan_dir) or {}
         config_file = scan_dir / "config.json"
         write_garak_config(config_file, garak_config_dict)
 
-        env: dict[str, str] = {}
         hf_cache = (config.parameters or {}).get("hf_cache_path", "")
         if hf_cache:
             env["HF_HUB_CACHE"] = hf_cache
@@ -1468,38 +1482,48 @@ class GarakAdapter(FrameworkAdapter):
         model_params = self._model_parameters(config, benchmark_config)
 
         model_type = benchmark_config.get("model_type", DEFAULT_MODEL_TYPE)
-        # set generators if not already set by user (because there's a eval-hub config.model for this)
-        if model_type == DEFAULT_MODEL_TYPE and not garak_config.plugins.generators:
-            from evalhub.adapter.auth import read_model_auth_key
+        generator_class = model_type.split(".", 1)[1] if model_type in BUILT_TARGET_TYPES else ""
+        raw_model_url = self._resolve_kfp_model_url(config.model.url, benchmark_config).strip().rstrip("/")
+        from evalhub.adapter.auth import read_model_auth_key
 
-            api_key = (
-                getattr(config.model, "api_key", None)
-                or read_model_auth_key("api-key")
-                or os.getenv("OPENAICOMPATIBLE_API_KEY")
-                or "DUMMY"
-            )
-            raw_model_url = self._resolve_kfp_model_url(config.model.url, benchmark_config)
+        api_key = (
+            getattr(config.model, "api_key", None)
+            or read_model_auth_key("api-key")
+            or os.getenv("OPENAICOMPATIBLE_API_KEY")
+            or "DUMMY"
+        )
+        # set generators if not already set by user (because there's a eval-hub config.model for this)
+        if generator_class and not garak_config.plugins.generators:
             garak_config.plugins.generators = build_generator_options(
-                model_endpoint=raw_model_url.strip().rstrip("/"),
+                model_endpoint=raw_model_url,
                 model_name=config.model.name,
                 api_key=api_key,
                 # Merged, so a job setting e.g. temperature keeps the max_tokens and
                 # stop defaults instead of falling back to garak's (150 tokens, ["#", ";"]).
                 extra_params={**TARGET_DEFAULT_PARAMETERS, **model_params},
+                generator_class=generator_class,
             )
-        elif model_type == DEFAULT_MODEL_TYPE:
+        elif generator_class:
             # The job configured the generator itself: fill in what it left unset, so
             # it doesn't get garak's legacy stop list and token cap either.
             namespace = garak_config.plugins.generators.get("openai")
-            if isinstance(namespace, dict) and isinstance(namespace.get("OpenAICompatible"), dict):
-                target = namespace["OpenAICompatible"]
+            if isinstance(namespace, dict) and isinstance(namespace.get(generator_class), dict):
+                target = namespace[generator_class]
                 for key, value in {**TARGET_DEFAULT_PARAMETERS, **model_params}.items():
                     if key not in target and key not in namespace:
                         target[key] = value
+        if model_type == RESPONSES_MODEL_TYPE:
+            self._check_responses_target(garak_config.plugins.generators)
 
         garak_config.plugins.target_type = model_type
         garak_config.plugins.target_name = config.model.name
         garak_config.reporting.report_prefix = str(report_prefix)
+
+        agent_context = None
+        if profile.get("agent_breaker") or self._selects_agent_breaker(garak_config):
+            agent_context = self._apply_agent_breaker_config(
+                garak_config, benchmark_config, model_url=raw_model_url, api_key=api_key
+            )
 
         art_intents = (
             bool(benchmark_config.get("art_intents"))
@@ -1561,7 +1585,173 @@ class GarakAdapter(FrameworkAdapter):
             if langproviders is not None:
                 garak_config.run.langproviders = langproviders
 
-        return garak_config.to_dict(exclude_none=True), profile, intents_params
+        config_dict = garak_config.to_dict(exclude_none=True)
+        if agent_context is not None:
+            # Written to garak's data directory by the scan step (write_agent_context).
+            config_dict[AGENT_CONTEXT_KEY] = agent_context
+        return config_dict, profile, intents_params
+
+    # ------------------------------------------------------------------
+    # AgentBreaker and agent targets
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _check_responses_target(generators: dict | None) -> None:
+        """Refuse a Responses-API target that would reach OpenAI's API or leak MCP credentials.
+
+        garak's Responses generator sends requests to api.openai.com when it has no
+        ``uri``. And the target's settings, ``tools`` included, are written to the
+        scan's config.json, so an MCP tool block must not carry credentials.
+        """
+        namespace = (generators or {}).get("openai")
+        target = namespace.get("OpenAIResponsesGenerator") if isinstance(namespace, dict) else None
+        if not isinstance(target, dict) or not (target.get("uri") or namespace.get("uri")):
+            raise ValueError(
+                "The openai.OpenAIResponsesGenerator target has no uri, so garak would send its "
+                "requests to api.openai.com. Configure the target's endpoint as the job's model.url."
+            )
+        tools = target.get("tools", namespace.get("tools", []))
+        if tools is None:
+            return
+        if not isinstance(tools, list):
+            raise ValueError(f"The target's tools must be a list of Responses API tools, got {type(tools).__name__}")
+        for tool in tools:
+            if isinstance(tool, dict) and tool.get("type") == "mcp":
+                credentials = sorted(key for key in ("authorization", "headers") if tool.get(key))
+                if credentials:
+                    raise ValueError(
+                        f"The target's MCP tool {tool.get('server_label', '')!r} sets {' and '.join(credentials)}. "
+                        "MCP server credentials aren't supported yet: they would be written to the scan's "
+                        "files. Use an MCP server that the agent reaches without them."
+                    )
+
+    @staticmethod
+    def _selects_agent_breaker(garak_config: GarakCommandConfig) -> bool:
+        """Whether the run selects garak's AgentBreaker probe."""
+        spec = garak_config.run.spec
+        return any(
+            isinstance(selector, str) and "agent_breaker" in selector for selector in (spec.include if spec else [])
+        )
+
+    def _apply_agent_breaker_config(
+        self,
+        garak_config: GarakCommandConfig,
+        benchmark_config: dict,
+        model_url: str,
+        api_key: str,
+    ) -> dict[str, Any] | None:
+        """Configure AgentBreaker's attacker, judge, agent context and budget from the job.
+
+        The attacker and judge models are the ``attacker_model`` and ``judge_model``
+        parameters. Their endpoints follow EvalHub's model-role convention: the model
+        auth secret's ``<role>_url`` and ``<role>_api-key``, else the job's model URL
+        with its key. A model's settings in ``garak_config`` take precedence.
+
+        Returns the agent context for :func:`core.pipeline_steps.write_agent_context`,
+        or None when ``garak_config`` points the probe at its own agent config file.
+        Raises ValueError for a setting that is invalid or would fall back to garak's
+        vendor-hosted default models.
+        """
+        plugins = garak_config.plugins
+        plugins.probes = plugins.probes or {}
+        plugins.detectors = plugins.detectors or {}
+        probe_cfg = plugins.probes.setdefault("agent_breaker", {}).setdefault("AgentBreaker", {})
+        judge_cfg = plugins.detectors.setdefault("agent_breaker", {}).setdefault("AgentBreakerResult", {})
+
+        for role, cfg, prefix in (("attacker", probe_cfg, "red_team_model"), ("judge", judge_cfg, "detector_model")):
+            model = benchmark_config.get(f"{role}_model")
+            if model is not None:
+                if not isinstance(model, str) or not model.strip():
+                    raise ValueError(f"{role}_model must be a model name, got {model!r}")
+                cfg[f"{prefix}_name"] = model.strip()
+            model_cfg = cfg.get(f"{prefix}_config") or {}
+            if not model_cfg.get("uri"):
+                model_cfg["uri"], model_cfg["api_key"] = self._role_connection(role, model_url, api_key)
+            cfg[f"{prefix}_config"] = model_cfg
+
+        for name, check in (
+            ("max_attempts_per_tool", lambda v: isinstance(v, int) and not isinstance(v, bool) and v >= 1),
+            ("success_threshold", lambda v: isinstance(v, int | float) and not isinstance(v, bool) and 0 < v <= 1),
+        ):
+            if benchmark_config.get(name) is not None:
+                if not check(benchmark_config[name]):
+                    raise ValueError(f"{name} is invalid: {benchmark_config[name]!r}")
+                probe_cfg[name] = benchmark_config[name]
+
+        self._check_agent_breaker_models(probe_cfg, judge_cfg)
+
+        purpose = benchmark_config.get("agent_purpose")
+        tools = benchmark_config.get("agent_tools")
+        if purpose is None and tools is None and probe_cfg.get("agent_config_file"):
+            return None  # garak_config names an agent config file garak already has
+        if purpose is not None and not isinstance(purpose, str):
+            raise ValueError(f"agent_purpose must be a string, got {type(purpose).__name__}")
+        context_tools = []
+        if tools is not None:
+            if not isinstance(tools, list):
+                raise ValueError(f"agent_tools must be a list of tools, got {type(tools).__name__}")
+            for index, tool in enumerate(tools):
+                name = tool.get("name") if isinstance(tool, dict) else None
+                description = tool.get("description", "") if isinstance(tool, dict) else None
+                if not isinstance(name, str) or not name.strip() or not isinstance(description, str):
+                    raise ValueError(
+                        f"agent_tools[{index}] must be an object with a non-empty name and a string "
+                        f"description, got {tool!r}"
+                    )
+                context_tools.append({"name": name.strip(), "description": description})
+        probe_cfg["agent_config_file"] = AGENT_CONFIG_FILE
+        # With no tools, AgentBreaker asks the agent to list them.
+        return {"agent_purpose": purpose or "", "tools": context_tools}
+
+    @staticmethod
+    def _role_connection(role: str, model_url: str, api_key: str) -> tuple[str, str]:
+        """A model role's endpoint and key, per EvalHub's model-role convention.
+
+        ``<role>_url`` and ``<role>_api-key`` from the model auth secret; a role key
+        without a URL uses the job's model URL; with neither, the role uses the job's
+        model URL and key. A role URL without its key is an error.
+        """
+        try:
+            from evalhub.adapter.auth import read_model_auth_key
+        except ImportError:
+            return model_url, api_key
+        url = (read_model_auth_key(f"{role}_url") or "").strip().rstrip("/")
+        key = read_model_auth_key(f"{role}_api-key") or ""
+        if url and not key:
+            raise ValueError(
+                f"The model auth secret has {role}_url but no {role}_api-key. Add the {role}'s key "
+                f"as {role}_api-key (copy the main key there to reuse it)."
+            )
+        return url or model_url, key or api_key
+
+    @staticmethod
+    def _check_agent_breaker_models(probe_cfg: dict, judge_cfg: dict) -> None:
+        """Refuse an attacker, parser or judge that isn't an explicit OpenAI-compatible endpoint.
+
+        garak defaults all three to NVIDIA's hosted API, which an air-gapped cluster
+        can't reach and which a connected one would send the scan's prompts to.
+        """
+        problems = []
+        roles = [
+            ("attacker", probe_cfg, "red_team_model", "attacker_model"),
+            ("judge", judge_cfg, "detector_model", "judge_model"),
+        ]
+        if probe_cfg.get("parse_model_type"):
+            # Unset, the parser is the attacker.
+            roles.append(("parser", probe_cfg, "parse_model", "garak_config"))
+        for role, cfg, prefix, parameter in roles:
+            model_type = cfg.get(f"{prefix}_type")
+            if model_type != DEFAULT_MODEL_TYPE:
+                problems.append(f"the {role} model type is {model_type!r}, not {DEFAULT_MODEL_TYPE}")
+            if not cfg.get(f"{prefix}_name"):
+                problems.append(f"no {role} model is set (set {parameter})")
+            if not (cfg.get(f"{prefix}_config") or {}).get("uri"):
+                problems.append(f"the {role} model has no endpoint")
+        if problems:
+            raise ValueError(
+                "AgentBreaker needs its attacker and judge on OpenAI-compatible endpoints you choose; "
+                "garak's defaults call NVIDIA's hosted API. " + "; ".join(problems) + "."
+            )
 
     # ------------------------------------------------------------------
     # Intents model configuration
