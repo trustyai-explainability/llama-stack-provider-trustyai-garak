@@ -365,6 +365,26 @@ class TestResolveConfigApiKeys:
         judge = config["plugins"]["detectors"]["agent_breaker"]["AgentBreakerResult"]["detector_model_config"]
         assert judge["api_key"] == "judge-key"
 
+    def test_agent_breaker_attacker_without_entries_gets_the_main_key_not_the_judges(self, monkeypatch):
+        """EvalHub's model-role convention: a role with no entries uses the job's endpoint and key.
+        Intents' attacker borrows the judge's key; AgentBreaker's would then send it to the target."""
+        from llama_stack_provider_trustyai_garak.core.pipeline_steps import _resolve_config_api_keys
+
+        for name in ("ATTACKER_API_KEY", "TARGET_API_KEY"):
+            monkeypatch.delenv(name, raising=False)
+        monkeypatch.setenv("JUDGE_API_KEY", "judge-key")
+        monkeypatch.setenv("API_KEY", "main-key")
+        probe = {"red_team_model_config": {"api_key": "***", "uri": "http://agent/v1"}}
+        tap = {"attack_model_config": {"api_key": "***", "uri": "http://localhost:8080/v1"}}
+        config = {"plugins": {"probes": {"agent_breaker": {"AgentBreaker": probe}, "tap": {"TAPIntent": tap}}}}
+        monkeypatch.setattr(
+            "llama_stack_provider_trustyai_garak.core.pipeline_steps._read_secret_file",
+            lambda name: {"judge_url": "http://judge/v1"}.get(name),
+        )
+        _resolve_config_api_keys(config)
+        assert probe["red_team_model_config"] == {"api_key": "main-key", "uri": "http://agent/v1"}
+        assert tap["attack_model_config"] == {"api_key": "judge-key", "uri": "http://judge/v1"}, "intents unchanged"
+
     def test_generic_fallback_in_config(self, monkeypatch):
         from llama_stack_provider_trustyai_garak.core.pipeline_steps import _resolve_config_api_keys
 

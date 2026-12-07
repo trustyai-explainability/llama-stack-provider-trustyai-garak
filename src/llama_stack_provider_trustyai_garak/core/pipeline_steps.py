@@ -218,6 +218,9 @@ def _resolve_config_api_keys(config: dict) -> None:
         "ATTACKER": ["attacker_url", "judge_url"],
         "EVALUATOR": ["evaluator_url", "judge_url"],
         "TRANSLATION": ["translation_url", "attacker_url", "judge_url"],
+        # AgentBreaker's attacker follows EvalHub's model-role convention: its own
+        # entries, else the job's model and key, never the judge's (see _walk).
+        "AGENT_ATTACKER": ["attacker_url"],
     }
 
     def _is_sidecar_uri(value: str) -> bool:
@@ -256,6 +259,9 @@ def _resolve_config_api_keys(config: dict) -> None:
 
     def _resolve_key_with_fallback(role: str) -> str:
         """Resolve API key for role, falling back to related roles before generic."""
+        if role == "AGENT_ATTACKER":
+            # The attacker's own key, else the job's main key.
+            return resolve_api_key("ATTACKER")
         own_key = _has_role_specific_key(role)
         if own_key:
             return own_key
@@ -276,9 +282,13 @@ def _resolve_config_api_keys(config: dict) -> None:
                 child_role = role
                 if key == "detector_model_config":
                     child_role = "JUDGE"
-                elif key in ("attack_model_config", "red_team_model_config", "parse_model_config"):
-                    # TAPIntent's attacker, and AgentBreaker's attacker and its parser.
-                    child_role = "ATTACKER"
+                elif key == "attack_model_config":
+                    child_role = "ATTACKER"  # TAPIntent's attacker
+                elif key in ("red_team_model_config", "parse_model_config"):
+                    # AgentBreaker's attacker and its parser. Unlike intents' roles, which
+                    # fan out to the judge's connection, a role without its own entries
+                    # uses the job's model endpoint, so it must not get the judge's key.
+                    child_role = "AGENT_ATTACKER"
                 elif key == "evaluator_model_config":
                     child_role = "EVALUATOR"
                 elif key == "langproviders" and isinstance(val, list):
