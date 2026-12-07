@@ -1015,6 +1015,93 @@ class TestSetupAndRunGarakLogErrors:
             setup_and_run_garak(config, None, scan_dir, 300)
 
 
+class TestGarakScanError:
+    """A failed scan raises GarakScanError carrying its result, for the KFP failure record."""
+
+    @patch("llama_stack_provider_trustyai_garak.core.garak_runner.run_garak_scan")
+    def test_setup_and_run_garak_raises_with_the_result(self, mock_scan, tmp_path):
+        from llama_stack_provider_trustyai_garak.core.garak_runner import GarakScanResult
+        from llama_stack_provider_trustyai_garak.errors import GarakScanError
+
+        failed = GarakScanResult(returncode=1, stdout="", stderr="boom", report_prefix=tmp_path / "scan")
+        mock_scan.return_value = failed
+
+        with pytest.raises(GarakScanError) as raised:
+            setup_and_run_garak(json.dumps({"plugins": {}}), None, tmp_path, 60)
+        assert raised.value.result is failed
+        assert isinstance(raised.value, GarakError), "existing `except GarakError` callers still catch it"
+
+    def test_it_can_be_pickled_and_copied(self):
+        import copy
+        import pickle
+
+        from llama_stack_provider_trustyai_garak.errors import GarakScanError
+
+        error = GarakScanError("Garak scan failed: boom", object())
+        assert str(pickle.loads(pickle.dumps(error))) == "Garak scan failed: boom"
+        assert str(copy.copy(error)) == "Garak scan failed: boom"
+
+
+class TestRedactConfigFile:
+    def test_redacts_api_keys(self, tmp_path):
+        from llama_stack_provider_trustyai_garak.core.pipeline_steps import redact_config_file
+
+        config_file = tmp_path / "config.json"
+        config_file.write_text(
+            json.dumps({"plugins": {"generators": {"openai": {"api_key": "sk-real", "model": "m"}}}})
+        )
+        redact_config_file(config_file)
+        assert json.loads(config_file.read_text()) == {
+            "plugins": {"generators": {"openai": {"api_key": "***", "model": "m"}}}
+        }
+
+    def test_deletes_a_file_it_cannot_parse(self, tmp_path):
+        from llama_stack_provider_trustyai_garak.core.pipeline_steps import redact_config_file
+
+        config_file = tmp_path / "config.json"
+        config_file.write_text('{"api_key": "sk-real", truncated')
+        redact_config_file(config_file)
+        assert not config_file.exists()
+
+    def test_missing_file_is_fine(self, tmp_path):
+        from llama_stack_provider_trustyai_garak.core.pipeline_steps import redact_config_file
+
+        redact_config_file(tmp_path / "config.json")
+
+
+class TestWriteGarakConfig:
+    """config.json holds the resolved API keys, so only its owner may read it."""
+
+    def test_new_file_is_owner_only(self, tmp_path):
+        from llama_stack_provider_trustyai_garak.core.garak_runner import write_garak_config
+
+        config_file = tmp_path / "config.json"
+        write_garak_config(config_file, {"plugins": {"generators": {"openai": {"api_key": "sk-real"}}}})
+
+        assert config_file.stat().st_mode & 0o777 == 0o600
+        assert json.loads(config_file.read_text())["plugins"]["generators"]["openai"]["api_key"] == "sk-real"
+
+    def test_existing_readable_file_is_tightened(self, tmp_path):
+        from llama_stack_provider_trustyai_garak.core.garak_runner import write_garak_config
+
+        config_file = tmp_path / "config.json"
+        config_file.write_text("old")
+        config_file.chmod(0o644)
+        write_garak_config(config_file, {"a": 1})
+
+        assert config_file.stat().st_mode & 0o777 == 0o600
+        assert json.loads(config_file.read_text()) == {"a": 1}
+
+    @patch("llama_stack_provider_trustyai_garak.core.garak_runner.convert_to_avid_report", return_value=True)
+    @patch("llama_stack_provider_trustyai_garak.core.garak_runner.run_garak_scan")
+    def test_setup_and_run_garak_writes_it_owner_only(self, mock_scan, _avid, tmp_path):
+        mock_scan.return_value = GarakScanResult(returncode=0, stdout="", stderr="", report_prefix=tmp_path / "scan")
+
+        setup_and_run_garak(json.dumps({"plugins": {}}), None, tmp_path, 60)
+
+        assert (tmp_path / "config.json").stat().st_mode & 0o777 == 0o600
+
+
 @patch("llama_stack_provider_trustyai_garak.core.garak_runner.run_garak_scan")
 def test_setup_and_run_garak_leads_with_a_context_window_overflow(mock_scan, tmp_path):
     """The KFP scan step's error (and pod log) names the cause too."""
