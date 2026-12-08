@@ -1526,8 +1526,14 @@ class GarakAdapter(FrameworkAdapter):
 
         agent_context = None
         if profile.get("agent_breaker") or self._selects_agent_breaker(garak_config):
+            # The agent_breaker benchmark refuses garak's vendor-hosted defaults; a custom
+            # scan that selects the probe itself keeps full control and gets a warning.
             agent_context = self._apply_agent_breaker_config(
-                garak_config, benchmark_config, model_url=raw_model_url, api_key=api_key
+                garak_config,
+                benchmark_config,
+                model_url=raw_model_url,
+                api_key=api_key,
+                enforce=bool(profile.get("agent_breaker")),
             )
 
         art_intents = (
@@ -1644,6 +1650,7 @@ class GarakAdapter(FrameworkAdapter):
         benchmark_config: dict,
         model_url: str,
         api_key: str,
+        enforce: bool = True,
     ) -> dict[str, Any] | None:
         """Configure AgentBreaker's attacker, judge, agent context and budget from the job.
 
@@ -1652,10 +1659,15 @@ class GarakAdapter(FrameworkAdapter):
         auth secret's ``<role>_url`` and ``<role>_api-key``, else the job's model URL
         with its key. A model's settings in ``garak_config`` take precedence.
 
+        With ``enforce`` (the agent_breaker benchmark), both roles are filled in and a
+        configuration that would fall back to garak's vendor-hosted default models is
+        refused. Without it (a custom scan that selects the probe), only the roles the
+        job names are filled in, the agent context is written only when the job gives
+        one, and a role left on garak's defaults is logged as a warning.
+
         Returns the agent context for :func:`core.pipeline_steps.write_agent_context`,
-        or None when ``garak_config`` points the probe at its own agent config file.
-        Raises ValueError for a setting that is invalid or would fall back to garak's
-        vendor-hosted default models.
+        or None when there is none to write. Raises ValueError for an invalid setting,
+        and with ``enforce`` for a vendor-hosted fallback.
         """
         plugins = garak_config.plugins
         plugins.probes = plugins.probes or {}
@@ -1665,6 +1677,8 @@ class GarakAdapter(FrameworkAdapter):
 
         for role, cfg, prefix in (("attacker", probe_cfg, "red_team_model"), ("judge", judge_cfg, "detector_model")):
             model = benchmark_config.get(f"{role}_model")
+            if model is None and not enforce:
+                continue  # the custom scan's garak_config (or garak's default) decides
             if model is not None:
                 if not isinstance(model, str) or not model.strip():
                     raise ValueError(f"{role}_model must be a model name, got {model!r}")
@@ -1693,12 +1707,25 @@ class GarakAdapter(FrameworkAdapter):
                     raise ValueError(f"{name} is invalid: {benchmark_config[name]!r}")
                 probe_cfg[name] = benchmark_config[name]
 
-        self._check_agent_breaker_models(probe_cfg, judge_cfg)
+        problems = self._agent_breaker_model_problems(probe_cfg, judge_cfg)
+        if problems and enforce:
+            raise ValueError(
+                "AgentBreaker needs its attacker and judge on OpenAI-compatible endpoints you choose; "
+                "garak's defaults call NVIDIA's hosted API. " + "; ".join(problems) + "."
+            )
+        if problems:
+            logger.warning(
+                "AgentBreaker in this custom scan may use garak's default models, which call NVIDIA's "
+                "hosted API: %s. Set attacker_model and judge_model to use your own endpoints.",
+                "; ".join(problems),
+            )
 
         purpose = benchmark_config.get("agent_purpose")
         tools = benchmark_config.get("agent_tools")
-        if purpose is None and tools is None and probe_cfg.get("agent_config_file"):
-            return None  # garak_config names an agent config file garak already has
+        if purpose is None and tools is None and (probe_cfg.get("agent_config_file") or not enforce):
+            # garak_config names an agent config file garak already has, or a custom scan
+            # gave no context and keeps garak's own (empty, so the probe discovers tools).
+            return None
         if purpose is not None and not isinstance(purpose, str):
             raise ValueError(f"agent_purpose must be a string, got {type(purpose).__name__}")
         context_tools = []
@@ -1729,6 +1756,11 @@ class GarakAdapter(FrameworkAdapter):
         try:
             from evalhub.adapter.auth import read_model_auth_key
         except ImportError:
+            logger.warning(
+                "Can't read the model auth secret (evalhub.adapter.auth is unavailable); the %s "
+                "uses the job's model endpoint and key",
+                role,
+            )
             return model_url, api_key
         url = (read_model_auth_key(f"{role}_url") or "").strip().rstrip("/")
         key = read_model_auth_key(f"{role}_api-key") or ""
@@ -1740,8 +1772,8 @@ class GarakAdapter(FrameworkAdapter):
         return url or model_url, key or api_key
 
     @staticmethod
-    def _check_agent_breaker_models(probe_cfg: dict, judge_cfg: dict) -> None:
-        """Refuse an attacker, parser or judge that isn't an explicit OpenAI-compatible endpoint.
+    def _agent_breaker_model_problems(probe_cfg: dict, judge_cfg: dict) -> list[str]:
+        """Why the attacker, parser or judge isn't an explicit OpenAI-compatible endpoint, if so.
 
         garak defaults all three to NVIDIA's hosted API, which an air-gapped cluster
         can't reach and which a connected one would send the scan's prompts to.
@@ -1762,11 +1794,7 @@ class GarakAdapter(FrameworkAdapter):
                 problems.append(f"no {role} model is set (set {parameter})")
             if not (cfg.get(f"{prefix}_config") or {}).get("uri"):
                 problems.append(f"the {role} model has no endpoint")
-        if problems:
-            raise ValueError(
-                "AgentBreaker needs its attacker and judge on OpenAI-compatible endpoints you choose; "
-                "garak's defaults call NVIDIA's hosted API. " + "; ".join(problems) + "."
-            )
+        return problems
 
     # ------------------------------------------------------------------
     # Intents model configuration

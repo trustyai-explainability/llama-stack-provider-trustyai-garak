@@ -6265,13 +6265,41 @@ class TestAgentBreaker:
                 {"attacker_model": "atk", "judge_model": "jdg", "garak_config": garak_config},
             )
 
-    def test_selecting_the_probe_elsewhere_gets_the_same_checks(self, monkeypatch, tmp_path):
-        with pytest.raises(ValueError, match="set attacker_model"):
-            self._build(monkeypatch, tmp_path, {"probes": "agent_breaker.AgentBreaker"}, benchmark_id="custom-scan")
+    def test_a_custom_scan_keeps_control_of_the_models_and_is_warned(self, monkeypatch, tmp_path, caplog):
+        """Selecting the probe in a custom scan is the user's own garak config: garak's defaults
+        (NVIDIA's hosted API) are allowed there, with a warning, and nothing is filled in."""
+        with caplog.at_level("WARNING"):
+            config_dict, _ = self._build(
+                monkeypatch, tmp_path, {"probes": "agent_breaker.AgentBreaker"}, benchmark_id="custom-scan"
+            )
+        probe, judge = self._roles(config_dict)
+        assert "red_team_model_name" not in probe and "detector_model_name" not in judge
+        assert "agent_breaker_context" not in config_dict, "garak's own (empty) agent file: discovery"
+        assert any("NVIDIA's hosted API" in r.getMessage() for r in caplog.records), caplog.text
 
-    def test_selecting_the_probe_elsewhere_gets_the_profile_model_settings(self, monkeypatch, tmp_path):
+    def test_a_custom_scan_fills_only_the_roles_it_names(self, monkeypatch, tmp_path):
+        own_judge = {"detector_model_type": "nim", "detector_model_name": "their-judge"}
+        garak_config = {"plugins": {"detectors": {"agent_breaker": {"AgentBreakerResult": own_judge}}}}
+        config_dict, _ = self._build(
+            monkeypatch,
+            tmp_path,
+            {"probes": "agent_breaker.AgentBreaker", "attacker_model": "atk", "garak_config": garak_config},
+            benchmark_id="custom-scan",
+        )
+        probe, judge = self._roles(config_dict)
+        assert (probe["red_team_model_name"], probe["red_team_model_config"]["uri"]) == ("atk", self.AGENT)
+        assert judge == own_judge, "the job's own judge settings are left alone"
+
+    def test_role_connection_warns_when_the_secret_cannot_be_read(self, monkeypatch, tmp_path, caplog):
+        module = _load_evalhub_garak_adapter(monkeypatch)
+        monkeypatch.setitem(sys.modules, "evalhub.adapter.auth", None)  # import fails
+        with caplog.at_level("WARNING"):
+            assert module.GarakAdapter._role_connection("judge", self.AGENT, "k") == (self.AGENT, "k")
+        assert any("model auth secret" in r.getMessage() and "judge" in r.getMessage() for r in caplog.records)
+
+    def test_a_custom_scan_naming_both_models_gets_the_profile_model_settings(self, monkeypatch, tmp_path):
         """Outside the profile, the role configs start empty: types, token limits and
-        suppressed parameters are filled in, so a job naming both models runs."""
+        suppressed parameters are filled in for the roles the job names."""
         config_dict, _ = self._build(
             monkeypatch,
             tmp_path,
@@ -6282,7 +6310,6 @@ class TestAgentBreaker:
         assert probe["red_team_model_type"] == judge["detector_model_type"] == "openai.OpenAICompatible"
         assert probe["red_team_model_config"]["max_tokens"] == judge["detector_model_config"]["max_tokens"] == 8192
         assert judge["detector_model_config"]["suppressed_params"] == ["n", "stop"]
-        assert "agent_breaker_context" in config_dict
 
     def test_a_garak_config_role_uri_still_gets_the_role_key(self, monkeypatch, tmp_path):
         """Endpoint and key are filled independently; the profile's "dummy" must not reach garak."""
