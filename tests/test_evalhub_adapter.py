@@ -6275,7 +6275,9 @@ class TestAgentBreaker:
         probe, judge = self._roles(config_dict)
         assert "red_team_model_name" not in probe and "detector_model_name" not in judge
         assert "agent_breaker_context" not in config_dict, "garak's own (empty) agent file: discovery"
-        assert any("NVIDIA's hosted API" in r.getMessage() for r in caplog.records), caplog.text
+        warning = next(r.getMessage() for r in caplog.records if "NVIDIA's hosted API" in r.getMessage())
+        assert "the attacker isn't configured, so garak's default applies (set attacker_model)" in warning
+        assert "the judge isn't configured" in warning and "None" not in warning
 
     def test_a_custom_scan_fills_only_the_roles_it_names(self, monkeypatch, tmp_path):
         own_judge = {"detector_model_type": "nim", "detector_model_name": "their-judge"}

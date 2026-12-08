@@ -1788,6 +1788,9 @@ class GarakAdapter(FrameworkAdapter):
             roles.append(("parser", probe_cfg, "parse_model", "garak_config"))
         for role, cfg, prefix, parameter in roles:
             model_type = cfg.get(f"{prefix}_type")
+            if not model_type and not cfg.get(f"{prefix}_name"):
+                problems.append(f"the {role} isn't configured, so garak's default applies (set {parameter})")
+                continue
             if model_type != DEFAULT_MODEL_TYPE:
                 problems.append(f"the {role} model type is {model_type!r}, not {DEFAULT_MODEL_TYPE}")
             if not cfg.get(f"{prefix}_name"):
