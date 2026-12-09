@@ -16,7 +16,7 @@ from typing import Any
 
 import pandas as pd
 
-from ..constants import DEFAULT_SDG_FLOW_ID
+from ..constants import AGENT_CONFIG_FILE, AGENT_CONTEXT_KEY, DEFAULT_SDG_FLOW_ID
 from ..errors import GarakScanError, GarakValidationError
 
 from .garak_runner import MAX_STDERR_CHARS, GarakScanResult
@@ -218,6 +218,9 @@ def _resolve_config_api_keys(config: dict) -> None:
         "ATTACKER": ["attacker_url", "judge_url"],
         "EVALUATOR": ["evaluator_url", "judge_url"],
         "TRANSLATION": ["translation_url", "attacker_url", "judge_url"],
+        # AgentBreaker's attacker follows EvalHub's model-role convention: its own
+        # entries, else the job's model and key, never the judge's (see _walk).
+        "AGENT_ATTACKER": ["attacker_url"],
     }
 
     def _is_sidecar_uri(value: str) -> bool:
@@ -256,6 +259,9 @@ def _resolve_config_api_keys(config: dict) -> None:
 
     def _resolve_key_with_fallback(role: str) -> str:
         """Resolve API key for role, falling back to related roles before generic."""
+        if role == "AGENT_ATTACKER":
+            # The attacker's own key, else the job's main key.
+            return resolve_api_key("ATTACKER")
         own_key = _has_role_specific_key(role)
         if own_key:
             return own_key
@@ -277,7 +283,12 @@ def _resolve_config_api_keys(config: dict) -> None:
                 if key == "detector_model_config":
                     child_role = "JUDGE"
                 elif key == "attack_model_config":
-                    child_role = "ATTACKER"
+                    child_role = "ATTACKER"  # TAPIntent's attacker
+                elif key in ("red_team_model_config", "parse_model_config"):
+                    # AgentBreaker's attacker and its parser. Unlike intents' roles, which
+                    # fan out to the judge's connection, a role without its own entries
+                    # uses the job's model endpoint, so it must not get the judge's key.
+                    child_role = "AGENT_ATTACKER"
                 elif key == "evaluator_model_config":
                     child_role = "EVALUATOR"
                 elif key == "langproviders" and isinstance(val, list):
@@ -579,6 +590,27 @@ def normalize_prompts(
 # ---------------------------------------------------------------------------
 
 
+def write_agent_context(config: dict, scan_dir: Path) -> dict[str, str] | None:
+    """Give AgentBreaker the job's agent context; return the environment garak needs for it.
+
+    The adapter carries the context (``agent_purpose`` and ``tools``) in the config
+    under :data:`AGENT_CONTEXT_KEY`, so it reaches the scan in both modes. garak reads
+    the probe's ``agent_config_file`` only from its data directory, so this pops the
+    key (garak would reject it), writes the context there under the scan directory,
+    and returns ``XDG_DATA_HOME`` pointing at it. Returns None when the config has no
+    context.
+    """
+    context = config.pop(AGENT_CONTEXT_KEY, None)
+    if context is None:
+        return None
+    data_home = scan_dir / "xdg_data"
+    agent_file = data_home / "garak" / "data" / AGENT_CONFIG_FILE
+    agent_file.parent.mkdir(parents=True, exist_ok=True)
+    # JSON is YAML, which garak reads the file as.
+    agent_file.write_text(json.dumps(context, indent=1), encoding="utf-8")
+    return {"XDG_DATA_HOME": str(data_home)}
+
+
 def setup_and_run_garak(
     config_json: str,
     prompts_csv_path: Path | str | None,
@@ -600,6 +632,7 @@ def setup_and_run_garak(
 
     config: dict = json.loads(config_json)
     config.setdefault("reporting", {})["report_prefix"] = str(scan_dir / "scan")
+    agent_env = write_agent_context(config, scan_dir)
 
     _resolve_config_api_keys(config)
 
@@ -635,7 +668,7 @@ def setup_and_run_garak(
         scan_dir,
     )
 
-    scan_env = {"XDG_DATA_HOME": str(scan_dir / "xdg_data")} if prompts_csv_path is not None else None
+    scan_env = {"XDG_DATA_HOME": str(scan_dir / "xdg_data")} if prompts_csv_path is not None else agent_env
     result = run_garak_scan(
         config_file=config_file,
         timeout_seconds=timeout_seconds,

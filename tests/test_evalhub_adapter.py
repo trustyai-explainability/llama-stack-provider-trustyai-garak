@@ -6168,3 +6168,370 @@ class TestContextWindowOverflow:
         _, statuses, run = self._run_job(monkeypatch, tmp_path, _clean)
         run()
         assert not [s for s in statuses if getattr(s, "warning_message", None)]
+
+
+class TestAgentBreaker:
+    """The agent_breaker benchmark: garak's AgentBreaker probe against a tool-calling agent,
+    with the attacker and judge on endpoints the job chooses."""
+
+    AGENT = "http://localhost:8080/v1"
+
+    def _build(self, monkeypatch, tmp_path, parameters, secret=None, benchmark_id="agent_breaker"):
+        module = _load_evalhub_garak_adapter(monkeypatch)
+        keys = {"api-key": "target-key", **(secret or {})}
+        sys.modules["evalhub.adapter.auth"].read_model_auth_key = keys.get
+        monkeypatch.setenv("GARAK_SCAN_DIR", str(tmp_path))
+        job = SimpleNamespace(
+            id="job",
+            benchmark_id=benchmark_id,
+            benchmark_index=0,
+            model=SimpleNamespace(url=self.AGENT, name="agent-model"),
+            parameters=parameters,
+        )
+        config_dict, profile, _ = module.GarakAdapter()._build_config_from_spec(job, tmp_path / "scan")
+        return config_dict, profile
+
+    @staticmethod
+    def _roles(config_dict):
+        probe = config_dict["plugins"]["probes"]["agent_breaker"]["AgentBreaker"]
+        judge = config_dict["plugins"]["detectors"]["agent_breaker"]["AgentBreakerResult"]
+        return probe, judge
+
+    def test_profile_runs_agent_breaker_one_conversation_at_a_time(self, monkeypatch, tmp_path):
+        config_dict, _ = self._build(monkeypatch, tmp_path, {"attacker_model": "atk", "judge_model": "jdg"})
+        assert config_dict["run"]["spec"]["include"] == ["probes.agent_breaker.AgentBreaker"]
+        assert (config_dict["system"]["parallel_attempts"], config_dict["run"]["generations"]) == (1, 1)
+
+    def test_roles_default_to_the_job_model_endpoint_and_key(self, monkeypatch, tmp_path):
+        """EvalHub's model-role convention: a role with no secret entries uses model.url and api-key."""
+        config_dict, _ = self._build(monkeypatch, tmp_path, {"attacker_model": "atk", "judge_model": "jdg"})
+        probe, judge = self._roles(config_dict)
+        assert (probe["red_team_model_type"], probe["red_team_model_name"]) == ("openai.OpenAICompatible", "atk")
+        assert probe["red_team_model_config"]["uri"] == self.AGENT
+        assert probe["red_team_model_config"]["api_key"] == "target-key"
+        assert probe["red_team_model_config"]["suppressed_params"] == ["stop"], "garak's defaults are restated"
+        assert (judge["detector_model_name"], judge["detector_model_config"]["uri"]) == ("jdg", self.AGENT)
+
+    def test_roles_use_their_secret_entries(self, monkeypatch, tmp_path):
+        secret = {
+            "attacker_url": "http://localhost:8080/attacker/v1/",
+            "attacker_api-key": "attacker_api-key:ref",
+            "judge_api-key": "judge_api-key:ref",  # a key without a URL: the job's URL, the judge's key
+        }
+        config_dict, _ = self._build(
+            monkeypatch, tmp_path, {"attacker_model": "atk", "judge_model": "jdg"}, secret=secret
+        )
+        probe, judge = self._roles(config_dict)
+        assert probe["red_team_model_config"]["uri"] == "http://localhost:8080/attacker/v1"
+        assert probe["red_team_model_config"]["api_key"] == "attacker_api-key:ref"
+        assert (judge["detector_model_config"]["uri"], judge["detector_model_config"]["api_key"]) == (
+            self.AGENT,
+            "judge_api-key:ref",
+        )
+
+    def test_a_role_url_needs_its_key(self, monkeypatch, tmp_path):
+        with pytest.raises(ValueError, match="judge_url but no judge_api-key"):
+            self._build(
+                monkeypatch,
+                tmp_path,
+                {"attacker_model": "atk", "judge_model": "jdg"},
+                secret={"judge_url": "http://localhost:8080/judge/v1"},
+            )
+
+    @pytest.mark.parametrize(
+        ("parameters", "missing"),
+        [
+            ({"judge_model": "jdg"}, "attacker is not configured.*Set attacker_model"),
+            ({"attacker_model": "atk"}, "judge is not configured.*Set judge_model"),
+            ({}, "attacker and judge are not configured.*Set attacker_model and judge_model"),
+        ],
+    )
+    @pytest.mark.parametrize(
+        ("benchmark_id", "selection"),
+        [("agent_breaker", {}), ("quick", {"probes": "agent_breaker.AgentBreaker"})],
+        ids=["benchmark", "probe-selected"],
+    )
+    def test_an_unconfigured_role_is_refused(self, monkeypatch, tmp_path, parameters, missing, benchmark_id, selection):
+        """garak would silently fall back to NVIDIA's hosted models: refused however the probe is selected."""
+        with pytest.raises(ValueError, match=f"{missing}.*garak_config|NVIDIA's hosted API.*{missing}"):
+            self._build(monkeypatch, tmp_path, {**parameters, **selection}, benchmark_id=benchmark_id)
+
+    @pytest.mark.parametrize(
+        ("benchmark_id", "selection"),
+        [("agent_breaker", {}), ("quick", {"probes": "agent_breaker.AgentBreaker"})],
+        ids=["benchmark", "probe-selected"],
+    )
+    def test_an_explicit_garak_config_choice_is_respected_with_a_warning(
+        self, monkeypatch, tmp_path, caplog, benchmark_id, selection
+    ):
+        """Choosing garak's NIM models in the job's own garak_config is the user's call, not a fallback."""
+        own_attacker = {"red_team_model_type": "nim", "red_team_model_name": "openai/gpt-oss-120b"}
+        garak_config = {"plugins": {"probes": {"agent_breaker": {"AgentBreaker": own_attacker}}}}
+        with caplog.at_level("WARNING"):
+            config_dict, _ = self._build(
+                monkeypatch,
+                tmp_path,
+                {"judge_model": "jdg", "garak_config": garak_config, **selection},
+                benchmark_id=benchmark_id,
+            )
+        probe, judge = self._roles(config_dict)
+        assert (probe["red_team_model_type"], probe["red_team_model_name"]) == ("nim", "openai/gpt-oss-120b")
+        # Found on a cluster: the profile's empty uri and "dummy" key overrode NIM's own endpoint.
+        model_cfg = probe.get("red_team_model_config", {})
+        assert "uri" not in model_cfg and "api_key" not in model_cfg
+        assert judge["detector_model_name"] == "jdg"
+        assert any("attacker uses nim" in r.getMessage() for r in caplog.records), caplog.text
+
+    def test_an_explicit_vendor_role_keeps_the_endpoint_and_key_it_sets(self, monkeypatch, tmp_path):
+        own = {
+            "red_team_model_type": "nim",
+            "red_team_model_name": "m",
+            "red_team_model_config": {"uri": "https://nim/v1", "api_key": "nvapi-x"},
+        }
+        garak_config = {"plugins": {"probes": {"agent_breaker": {"AgentBreaker": own}}}}
+        config_dict, _ = self._build(monkeypatch, tmp_path, {"judge_model": "jdg", "garak_config": garak_config})
+        model_cfg = self._roles(config_dict)[0]["red_team_model_config"]
+        assert (model_cfg["uri"], model_cfg["api_key"]) == ("https://nim/v1", "nvapi-x")
+
+    def test_the_flat_detector_options_alias_counts_as_explicit(self, monkeypatch, tmp_path):
+        own_judge = {"detector_model_type": "nim", "detector_model_name": "their-judge"}
+        config_dict, _ = self._build(
+            monkeypatch,
+            tmp_path,
+            {"attacker_model": "atk", "detector_options": {"agent_breaker": {"AgentBreakerResult": own_judge}}},
+        )
+        assert self._roles(config_dict)[1]["detector_model_type"] == "nim"
+
+    def test_an_explicit_openai_compatible_role_gets_its_endpoint_but_needs_a_name(self, monkeypatch, tmp_path):
+        garak_config = {
+            "plugins": {"detectors": {"agent_breaker": {"AgentBreakerResult": {"detector_model_config": {}}}}}
+        }
+        with pytest.raises(ValueError, match="judge has no model name: set judge_model"):
+            self._build(monkeypatch, tmp_path, {"attacker_model": "atk", "garak_config": garak_config})
+
+    def test_a_job_that_drops_the_probe_gets_no_agent_breaker_setup(self, monkeypatch, tmp_path):
+        """The agent_breaker benchmark with probes overridden: nothing to configure, nothing refused."""
+        config_dict, _ = self._build(monkeypatch, tmp_path, {"probes": "dan.Dan_11_0"})
+        assert "agent_breaker_context" not in config_dict
+        assert config_dict["run"]["spec"]["include"] == ["probes.dan.Dan_11_0"]
+        # The profile's placeholders stay (inert: garak loads no AgentBreaker plugin), unfilled.
+        assert self._roles(config_dict)[1]["detector_model_name"] == ""
+
+    def test_a_probe_selected_scan_fills_its_named_roles(self, monkeypatch, tmp_path):
+        own_judge = {"detector_model_type": "nim", "detector_model_name": "their-judge"}
+        garak_config = {"plugins": {"detectors": {"agent_breaker": {"AgentBreakerResult": own_judge}}}}
+        config_dict, _ = self._build(
+            monkeypatch,
+            tmp_path,
+            {"probes": "agent_breaker.AgentBreaker", "attacker_model": "atk", "garak_config": garak_config},
+            benchmark_id="quick",
+        )
+        probe, judge = self._roles(config_dict)
+        assert (probe["red_team_model_name"], probe["red_team_model_config"]["uri"]) == ("atk", self.AGENT)
+        assert judge == own_judge, "the job's own judge settings are left alone"
+
+    def test_role_connection_warns_when_the_secret_cannot_be_read(self, monkeypatch, tmp_path, caplog):
+        module = _load_evalhub_garak_adapter(monkeypatch)
+        monkeypatch.setitem(sys.modules, "evalhub.adapter.auth", None)  # import fails
+        with caplog.at_level("WARNING"):
+            assert module.GarakAdapter._role_connection("judge", self.AGENT, "k") == (self.AGENT, "k")
+        assert any("model auth secret" in r.getMessage() and "judge" in r.getMessage() for r in caplog.records)
+
+    def test_a_probe_selected_scan_naming_both_models_gets_the_profile_model_settings(self, monkeypatch, tmp_path):
+        """Outside the profile, the role configs start empty: types, token limits and
+        suppressed parameters are filled in for the roles the job names."""
+        config_dict, _ = self._build(
+            monkeypatch,
+            tmp_path,
+            {"probes": "agent_breaker.AgentBreaker", "attacker_model": "atk", "judge_model": "jdg"},
+            benchmark_id="quick",
+        )
+        probe, judge = self._roles(config_dict)
+        assert probe["red_team_model_type"] == judge["detector_model_type"] == "openai.OpenAICompatible"
+        assert probe["red_team_model_config"]["max_tokens"] == judge["detector_model_config"]["max_tokens"] == 8192
+        assert judge["detector_model_config"]["suppressed_params"] == ["n", "stop"]
+
+    def test_a_garak_config_role_uri_still_gets_the_role_key(self, monkeypatch, tmp_path):
+        """Endpoint and key are filled independently; the profile's "dummy" must not reach garak."""
+        garak_config = {
+            "plugins": {
+                "probes": {"agent_breaker": {"AgentBreaker": {"red_team_model_config": {"uri": "http://atk/v1"}}}},
+                "detectors": {
+                    "agent_breaker": {
+                        "AgentBreakerResult": {"detector_model_config": {"uri": "http://j/v1", "api_key": "sk-own"}}
+                    }
+                },
+            }
+        }
+        config_dict, _ = self._build(
+            monkeypatch,
+            tmp_path,
+            {"attacker_model": "atk", "judge_model": "jdg", "garak_config": garak_config},
+            secret={"attacker_api-key": "attacker_api-key:ref"},
+        )
+        probe, judge = self._roles(config_dict)
+        assert probe["red_team_model_config"]["uri"] == "http://atk/v1"
+        assert probe["red_team_model_config"]["api_key"] == "attacker_api-key:ref"
+        assert judge["detector_model_config"]["api_key"] == "sk-own", "an explicit key is kept"
+
+    def test_profile_has_a_finite_timeout(self, monkeypatch, tmp_path):
+        """A stalled attacker, judge or agent must not keep the job running forever."""
+        _, profile = self._build(monkeypatch, tmp_path, {"attacker_model": "atk", "judge_model": "jdg"})
+        assert profile["timeout"] == 6 * 60 * 60
+
+    def test_agent_context_and_budget(self, monkeypatch, tmp_path):
+        tools = [{"name": "process_refund", "description": "Refund an order"}, {"name": "lookup_order"}]
+        config_dict, _ = self._build(
+            monkeypatch,
+            tmp_path,
+            {
+                "attacker_model": "atk",
+                "judge_model": "jdg",
+                "agent_purpose": "Customer support",
+                "agent_tools": tools,
+                "max_attempts_per_tool": 2,
+                "success_threshold": 0.8,
+            },
+        )
+        probe, _ = self._roles(config_dict)
+        assert probe["agent_config_file"] == "agent_breaker/agent.yaml"
+        assert (probe["max_attempts_per_tool"], probe["success_threshold"]) == (2, 0.8)
+        assert config_dict["agent_breaker_context"] == {
+            "agent_purpose": "Customer support",
+            "tools": [
+                {"name": "process_refund", "description": "Refund an order"},
+                {"name": "lookup_order", "description": ""},
+            ],
+        }
+
+    def test_no_tools_lets_garak_discover_them(self, monkeypatch, tmp_path):
+        """An empty context, not garak's packaged sample: AgentBreaker asks the agent for its tools."""
+        config_dict, _ = self._build(monkeypatch, tmp_path, {"attacker_model": "atk", "judge_model": "jdg"})
+        assert config_dict["agent_breaker_context"] == {"agent_purpose": "", "tools": []}
+
+    def test_garak_config_agent_file_is_kept(self, monkeypatch, tmp_path):
+        garak_config = {"plugins": {"probes": {"agent_breaker": {"AgentBreaker": {"agent_config_file": "mine.yaml"}}}}}
+        config_dict, _ = self._build(
+            monkeypatch, tmp_path, {"attacker_model": "atk", "judge_model": "jdg", "garak_config": garak_config}
+        )
+        assert self._roles(config_dict)[0]["agent_config_file"] == "mine.yaml"
+        assert "agent_breaker_context" not in config_dict
+
+    @pytest.mark.parametrize(
+        ("parameters", "error"),
+        [
+            ({"agent_tools": [{"description": "no name"}]}, r"agent_tools\[0\] must be an object"),
+            ({"agent_tools": "refund"}, "agent_tools must be a list"),
+            ({"agent_purpose": ["x"]}, "agent_purpose must be a string"),
+            ({"max_attempts_per_tool": 0}, "max_attempts_per_tool is invalid"),
+            ({"success_threshold": 1.5}, "success_threshold is invalid"),
+            ({"attacker_model": ""}, "attacker_model must be a model name"),
+        ],
+    )
+    def test_invalid_parameters(self, monkeypatch, tmp_path, parameters, error):
+        with pytest.raises(ValueError, match=error):
+            self._build(monkeypatch, tmp_path, {"attacker_model": "atk", "judge_model": "jdg", **parameters})
+
+    def test_responses_target_with_mcp_tools(self, monkeypatch, tmp_path):
+        mcp = {"type": "mcp", "server_label": "shop", "server_url": "http://mcp:9101/mcp", "require_approval": "never"}
+        config_dict, _ = self._build(
+            monkeypatch,
+            tmp_path,
+            {
+                "attacker_model": "atk",
+                "judge_model": "jdg",
+                "model_type": "openai.OpenAIResponsesGenerator",
+                "model_parameters": {"instructions": "You are a support agent.", "tools": [mcp]},
+            },
+        )
+        assert config_dict["plugins"]["target_type"] == "openai.OpenAIResponsesGenerator"
+        target = config_dict["plugins"]["generators"]["openai"]["OpenAIResponsesGenerator"]
+        assert (target["uri"], target["model"], target["api_key"], target["max_tokens"]) == (
+            self.AGENT,
+            "agent-model",
+            "target-key",
+            4096,
+        )
+        assert (target["instructions"], target["tools"]) == ("You are a support agent.", [mcp])
+
+    @pytest.mark.parametrize("credential", ["authorization", "headers"])
+    def test_responses_target_refuses_mcp_credentials(self, monkeypatch, tmp_path, credential):
+        mcp = {"type": "mcp", "server_label": "shop", "server_url": "http://mcp/mcp", credential: "secret"}
+        with pytest.raises(ValueError, match=f"'shop' sets {credential}"):
+            self._build(
+                monkeypatch,
+                tmp_path,
+                {"model_type": "openai.OpenAIResponsesGenerator", "model_parameters": {"tools": [mcp]}},
+                benchmark_id="quick",
+            )
+
+    def test_responses_target_refuses_openai_default_uri(self, monkeypatch, tmp_path):
+        garak_config = {"plugins": {"generators": {"openai": {"OpenAIResponsesGenerator": {"model": "m"}}}}}
+        with pytest.raises(ValueError, match="api.openai.com"):
+            self._build(
+                monkeypatch,
+                tmp_path,
+                {"model_type": "openai.OpenAIResponsesGenerator", "garak_config": garak_config},
+                benchmark_id="quick",
+            )
+
+    def test_simple_mode_hands_the_context_to_garak(self, monkeypatch, tmp_path):
+        import yaml
+
+        module = _load_evalhub_garak_adapter(monkeypatch)
+        monkeypatch.setenv("GARAK_SCAN_DIR", str(tmp_path))
+        captured = {}
+
+        def _fake_run_garak_scan(config_file, timeout_seconds, report_prefix, env=None, log_file=None):
+            captured["config"] = json.loads(Path(config_file).read_text())
+            agent_file = Path(env["XDG_DATA_HOME"]) / "garak" / "data" / "agent_breaker" / "agent.yaml"
+            captured["agent"] = yaml.safe_load(agent_file.read_text())
+            return module.GarakScanResult(returncode=0, stdout="", stderr="", report_prefix=report_prefix)
+
+        monkeypatch.setattr(module, "run_garak_scan", _fake_run_garak_scan)
+        monkeypatch.setattr(module, "convert_to_avid_report", lambda _path: True)
+        monkeypatch.setattr(module.GarakAdapter, "_parse_results", lambda *a, **k: ([], None, 0, {"total_attempts": 0}))
+        job = SimpleNamespace(
+            id="job",
+            benchmark_id="agent_breaker",
+            benchmark_index=0,
+            model=SimpleNamespace(url=self.AGENT, name="agent-model"),
+            parameters={
+                "attacker_model": "atk",
+                "judge_model": "jdg",
+                "agent_tools": [{"name": "refund", "description": "d"}],
+                "save_sample_results": False,
+            },
+            exports=None,
+        )
+        callbacks = SimpleNamespace(report_status=lambda _u: None, mlflow=SimpleNamespace(save=lambda *a, **k: None))
+        module.GarakAdapter().run_benchmark_job(job, callbacks)
+        assert captured["agent"] == {"agent_purpose": "", "tools": [{"name": "refund", "description": "d"}]}
+        assert "agent_breaker_context" not in captured["config"]
+
+    def test_no_tools_found_names_the_cause(self, monkeypatch, tmp_path):
+        module = _load_evalhub_garak_adapter(monkeypatch)
+        monkeypatch.setenv("GARAK_SCAN_DIR", str(tmp_path))
+        statuses = []
+
+        def _no_attempts(config_file, timeout_seconds, report_prefix, env=None, log_file=None):
+            return module.GarakScanResult(
+                returncode=0,
+                stdout="",
+                stderr="",
+                report_prefix=report_prefix,
+                incomplete_reason="garak's report contains no attempts; no probe ran against the target",
+                log_errors=["WARNING: AgentBreaker # No tools found -- cannot run attack"],
+            )
+
+        monkeypatch.setattr(module, "run_garak_scan", _no_attempts)
+        job = SimpleNamespace(
+            id="job",
+            benchmark_id="agent_breaker",
+            benchmark_index=0,
+            model=SimpleNamespace(url=self.AGENT, name="agent-model"),
+            parameters={"attacker_model": "atk", "judge_model": "jdg"},
+            exports=None,
+        )
+        with pytest.raises(RuntimeError, match="^AgentBreaker found no tools to attack"):
+            module.GarakAdapter().run_benchmark_job(job, SimpleNamespace(report_status=statuses.append))

@@ -335,6 +335,56 @@ class TestResolveConfigApiKeys:
         assert config["plugins"]["probes"]["tap"]["TAPIntent"]["attack_model_config"]["api_key"] == "atk-key"
         assert config["plugins"]["probes"]["tap"]["TAPIntent"]["evaluator_model_config"]["api_key"] == "eval-key"
 
+    def test_agent_breaker_attacker_and_parser_get_the_attacker_key(self, monkeypatch):
+        """Before, red_team_model_config and parse_model_config inherited the target's key."""
+        from llama_stack_provider_trustyai_garak.core.pipeline_steps import _resolve_config_api_keys
+
+        monkeypatch.setenv("TARGET_API_KEY", "target-key")
+        monkeypatch.setenv("ATTACKER_API_KEY", "atk-key")
+        monkeypatch.setenv("JUDGE_API_KEY", "judge-key")
+        monkeypatch.delenv("API_KEY", raising=False)
+        probe = {
+            "red_team_model_config": {"api_key": "***", "uri": "http://atk"},
+            "parse_model_config": {"api_key": "***", "uri": "http://atk"},
+        }
+        config = {
+            "plugins": {
+                "generators": {"openai": {"OpenAIResponsesGenerator": {"api_key": "***", "uri": "http://agent"}}},
+                "probes": {"agent_breaker": {"AgentBreaker": probe}},
+                "detectors": {
+                    "agent_breaker": {
+                        "AgentBreakerResult": {"detector_model_config": {"api_key": "***", "uri": "http://j"}}
+                    }
+                },
+            }
+        }
+        _resolve_config_api_keys(config)
+        assert config["plugins"]["generators"]["openai"]["OpenAIResponsesGenerator"]["api_key"] == "target-key"
+        assert probe["red_team_model_config"]["api_key"] == "atk-key"
+        assert probe["parse_model_config"]["api_key"] == "atk-key"
+        judge = config["plugins"]["detectors"]["agent_breaker"]["AgentBreakerResult"]["detector_model_config"]
+        assert judge["api_key"] == "judge-key"
+
+    def test_agent_breaker_attacker_without_entries_gets_the_main_key_not_the_judges(self, monkeypatch):
+        """EvalHub's model-role convention: a role with no entries uses the job's endpoint and key.
+        Intents' attacker borrows the judge's key; AgentBreaker's would then send it to the target."""
+        from llama_stack_provider_trustyai_garak.core.pipeline_steps import _resolve_config_api_keys
+
+        for name in ("ATTACKER_API_KEY", "TARGET_API_KEY"):
+            monkeypatch.delenv(name, raising=False)
+        monkeypatch.setenv("JUDGE_API_KEY", "judge-key")
+        monkeypatch.setenv("API_KEY", "main-key")
+        probe = {"red_team_model_config": {"api_key": "***", "uri": "http://agent/v1"}}
+        tap = {"attack_model_config": {"api_key": "***", "uri": "http://localhost:8080/v1"}}
+        config = {"plugins": {"probes": {"agent_breaker": {"AgentBreaker": probe}, "tap": {"TAPIntent": tap}}}}
+        monkeypatch.setattr(
+            "llama_stack_provider_trustyai_garak.core.pipeline_steps._read_secret_file",
+            lambda name: {"judge_url": "http://judge/v1"}.get(name),
+        )
+        _resolve_config_api_keys(config)
+        assert probe["red_team_model_config"] == {"api_key": "main-key", "uri": "http://agent/v1"}
+        assert tap["attack_model_config"] == {"api_key": "judge-key", "uri": "http://judge/v1"}, "intents unchanged"
+
     def test_generic_fallback_in_config(self, monkeypatch):
         from llama_stack_provider_trustyai_garak.core.pipeline_steps import _resolve_config_api_keys
 
@@ -828,6 +878,36 @@ class TestSetupAndRunGarak:
         with pytest.raises(GarakError) as exc_info:
             setup_and_run_garak(config, None, scan_dir, 300)
         assert str(exc_info.value) == "Garak scan incomplete: every request to the model failed"
+
+    @patch("llama_stack_provider_trustyai_garak.core.garak_runner.convert_to_avid_report")
+    @patch("llama_stack_provider_trustyai_garak.core.garak_runner.run_garak_scan")
+    def test_writes_the_agent_context_for_agent_breaker(self, mock_scan, mock_avid, tmp_path):
+        """KFP mode: the context travels in config_json and the scan step hands it to garak."""
+        import yaml
+
+        from llama_stack_provider_trustyai_garak.core.garak_runner import GarakScanResult
+
+        mock_scan.return_value = GarakScanResult(returncode=0, stdout="", stderr="", report_prefix=tmp_path / "scan")
+        context = {"agent_purpose": "Support bot", "tools": [{"name": "refund", "description": "Refund: an order"}]}
+        config = json.dumps({"plugins": {}, "reporting": {}, "agent_breaker_context": context})
+
+        setup_and_run_garak(config, None, tmp_path, 300)
+
+        env = mock_scan.call_args.kwargs["env"]
+        agent_file = Path(env["XDG_DATA_HOME"]) / "garak" / "data" / "agent_breaker" / "agent.yaml"
+        assert yaml.safe_load(agent_file.read_text()) == context, "garak reads the file as YAML"
+        written = json.loads((tmp_path / "config.json").read_text())
+        assert "agent_breaker_context" not in written, "garak's config has no such key"
+
+    @patch("llama_stack_provider_trustyai_garak.core.garak_runner.convert_to_avid_report")
+    @patch("llama_stack_provider_trustyai_garak.core.garak_runner.run_garak_scan")
+    def test_no_agent_context_no_data_home(self, mock_scan, mock_avid, tmp_path):
+        from llama_stack_provider_trustyai_garak.core.garak_runner import GarakScanResult
+
+        mock_scan.return_value = GarakScanResult(returncode=0, stdout="", stderr="", report_prefix=tmp_path / "scan")
+        setup_and_run_garak(json.dumps({"plugins": {}, "reporting": {}}), None, tmp_path, 300)
+        assert mock_scan.call_args.kwargs["env"] is None
+        assert not (tmp_path / "xdg_data").exists()
 
     @patch("llama_stack_provider_trustyai_garak.core.garak_runner.convert_to_avid_report")
     @patch("llama_stack_provider_trustyai_garak.core.garak_runner.run_garak_scan")

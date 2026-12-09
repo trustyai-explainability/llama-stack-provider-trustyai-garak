@@ -9,7 +9,25 @@ KUBEFLOW_CANDIDATE_NAMESPACES = ["redhat-ods-applications", "opendatahub"]
 # Default values
 DEFAULT_TIMEOUT = 0
 DEFAULT_MODEL_TYPE = "openai.OpenAICompatible"
+# An agent behind the OpenAI Responses API, which runs its own tools (e.g. MCP servers).
+RESPONSES_MODEL_TYPE = "openai.OpenAIResponsesGenerator"
+# Target types whose generator the adapter builds from the job's model.url and model.name.
+BUILT_TARGET_TYPES = (DEFAULT_MODEL_TYPE, RESPONSES_MODEL_TYPE)
 DEFAULT_EVAL_THRESHOLD = 0.5
+# AgentBreaker's agent context (purpose and tools) travels in the garak config under
+# this key, and the scan step writes it to this file in garak's data directory.
+AGENT_CONTEXT_KEY = "agent_breaker_context"
+AGENT_CONFIG_FILE = "agent_breaker/agent.yaml"
+# AgentBreaker's attacker and judge model settings. A model config replaces garak's
+# default one, so these restate garak's token limits and suppressed parameters.
+AGENT_BREAKER_MODEL_DEFAULTS = {
+    "red_team_model": {"max_tokens": 8192, "suppressed_params": ["stop"]},
+    "detector_model": {"max_tokens": 8192, "suppressed_params": ["n", "stop"]},
+}
+# A bound on an agent_breaker scan: a stalled attacker, judge or agent must not keep the
+# job running forever. Agent turns can take minutes each, so it is generous; set
+# timeout_seconds to change it.
+AGENT_BREAKER_TIMEOUT_SECONDS = 6 * 60 * 60
 
 # evalhub adapter
 EXECUTION_MODE_SIMPLE = "simple"
