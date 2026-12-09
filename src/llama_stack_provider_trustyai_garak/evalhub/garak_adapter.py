@@ -1525,15 +1525,11 @@ class GarakAdapter(FrameworkAdapter):
         garak_config.reporting.report_prefix = str(report_prefix)
 
         agent_context = None
-        if profile.get("agent_breaker") or self._selects_agent_breaker(garak_config):
-            # The agent_breaker benchmark refuses garak's vendor-hosted defaults; a custom
-            # scan that selects the probe itself keeps full control and gets a warning.
+        if self._selects_agent_breaker(garak_config):
+            # The same rules whether the probe comes from the agent_breaker benchmark or
+            # the job's own probe selection; the profile only supplies defaults.
             agent_context = self._apply_agent_breaker_config(
-                garak_config,
-                benchmark_config,
-                model_url=raw_model_url,
-                api_key=api_key,
-                enforce=bool(profile.get("agent_breaker")),
+                garak_config, benchmark_config, model_url=raw_model_url, api_key=api_key
             )
 
         art_intents = (
@@ -1650,24 +1646,27 @@ class GarakAdapter(FrameworkAdapter):
         benchmark_config: dict,
         model_url: str,
         api_key: str,
-        enforce: bool = True,
     ) -> dict[str, Any] | None:
         """Configure AgentBreaker's attacker, judge, agent context and budget from the job.
 
-        The attacker and judge models are the ``attacker_model`` and ``judge_model``
-        parameters. Their endpoints follow EvalHub's model-role convention: the model
-        auth secret's ``<role>_url`` and ``<role>_api-key``, else the job's model URL
-        with its key. A model's settings in ``garak_config`` take precedence.
+        Each role (attacker, judge) is configured by the job in one of two ways:
 
-        With ``enforce`` (the agent_breaker benchmark), both roles are filled in and a
-        configuration that would fall back to garak's vendor-hosted default models is
-        refused. Without it (a custom scan that selects the probe), only the roles the
-        job names are filled in, the agent context is written only when the job gives
-        one, and a role left on garak's defaults is logged as a warning.
+        - **Named:** ``attacker_model`` / ``judge_model``. Its endpoint follows EvalHub's
+          model-role convention: the model auth secret's ``<role>_url`` and
+          ``<role>_api-key``, else the job's model URL with its key.
+        - **Explicitly, in the job's own garak_config** (``plugins.probes.agent_breaker.
+          AgentBreaker.red_team_model_*``, ``plugins.detectors.agent_breaker.
+          AgentBreakerResult.detector_model_*``). Respected as given; an
+          OpenAI-compatible model's missing endpoint or key is filled in as above, and
+          another model type (e.g. ``nim``) is used as chosen, with a warning.
+
+        A role the job doesn't configure at all is refused: garak would silently fall
+        back to its default, which calls NVIDIA's hosted API. Explicit choices are the
+        user's; only the silent fallback is blocked.
 
         Returns the agent context for :func:`core.pipeline_steps.write_agent_context`,
-        or None when there is none to write. Raises ValueError for an invalid setting,
-        and with ``enforce`` for a vendor-hosted fallback.
+        or None when the job's garak_config names its own agent config file. Raises
+        ValueError for an invalid setting or an unconfigured role.
         """
         plugins = garak_config.plugins
         plugins.probes = plugins.probes or {}
@@ -1675,17 +1674,28 @@ class GarakAdapter(FrameworkAdapter):
         probe_cfg = plugins.probes.setdefault("agent_breaker", {}).setdefault("AgentBreaker", {})
         judge_cfg = plugins.detectors.setdefault("agent_breaker", {}).setdefault("AgentBreakerResult", {})
 
-        for role, cfg, prefix in (("attacker", probe_cfg, "red_team_model"), ("judge", judge_cfg, "detector_model")):
+        unconfigured = []
+        for role, cfg, prefix, kind, cls in (
+            ("attacker", probe_cfg, "red_team_model", "probes", "AgentBreaker"),
+            ("judge", judge_cfg, "detector_model", "detectors", "AgentBreakerResult"),
+        ):
             model = benchmark_config.get(f"{role}_model")
-            if model is None and not enforce:
-                continue  # the custom scan's garak_config (or garak's default) decides
             if model is not None:
                 if not isinstance(model, str) or not model.strip():
                     raise ValueError(f"{role}_model must be a model name, got {model!r}")
                 cfg[f"{prefix}_name"] = model.strip()
-            # Fill what's unset (the probe may be selected outside its profile), keeping
-            # what the job's garak_config sets; the guard below checks the result.
-            cfg[f"{prefix}_type"] = cfg.get(f"{prefix}_type") or DEFAULT_MODEL_TYPE
+            elif not self._job_configures(benchmark_config, kind, cls, prefix):
+                unconfigured.append(role)
+                continue
+            model_type = cfg.get(f"{prefix}_type") or DEFAULT_MODEL_TYPE
+            cfg[f"{prefix}_type"] = model_type
+            if model_type != DEFAULT_MODEL_TYPE:
+                logger.warning(
+                    "AgentBreaker's %s uses %s, as the job's garak_config sets it; it may call a vendor-hosted API",
+                    role,
+                    model_type,
+                )
+                continue
             model_cfg = cfg.get(f"{prefix}_config") or {}
             for key, value in AGENT_BREAKER_MODEL_DEFAULTS[prefix].items():
                 model_cfg.setdefault(key, deepcopy(value))
@@ -1697,6 +1707,21 @@ class GarakAdapter(FrameworkAdapter):
             if str(model_cfg.get("api_key") or "").strip().lower() in _PLACEHOLDER_KEYS:
                 model_cfg["api_key"] = key
             cfg[f"{prefix}_config"] = model_cfg
+            if not cfg.get(f"{prefix}_name"):
+                raise ValueError(f"AgentBreaker's {role} has no model name: set {role}_model")
+        if unconfigured:
+            raise ValueError(
+                f"AgentBreaker's {' and '.join(unconfigured)} "
+                f"{'is' if len(unconfigured) == 1 else 'are'} not configured, and garak's default "
+                f"calls NVIDIA's hosted API. Set {' and '.join(f'{r}_model' for r in unconfigured)} "
+                "(the endpoint comes from the model auth secret), or configure it in garak_config."
+            )
+        parse_type = probe_cfg.get("parse_model_type")
+        if parse_type and parse_type != DEFAULT_MODEL_TYPE:
+            logger.warning(
+                "AgentBreaker's parser uses %s, as the job's garak_config sets it; it may call a vendor-hosted API",
+                parse_type,
+            )
 
         for name, check in (
             ("max_attempts_per_tool", lambda v: isinstance(v, int) and not isinstance(v, bool) and v >= 1),
@@ -1707,25 +1732,10 @@ class GarakAdapter(FrameworkAdapter):
                     raise ValueError(f"{name} is invalid: {benchmark_config[name]!r}")
                 probe_cfg[name] = benchmark_config[name]
 
-        problems = self._agent_breaker_model_problems(probe_cfg, judge_cfg)
-        if problems and enforce:
-            raise ValueError(
-                "AgentBreaker needs its attacker and judge on OpenAI-compatible endpoints you choose; "
-                "garak's defaults call NVIDIA's hosted API. " + "; ".join(problems) + "."
-            )
-        if problems:
-            logger.warning(
-                "AgentBreaker in this custom scan may use garak's default models, which call NVIDIA's "
-                "hosted API: %s. Set attacker_model and judge_model to use your own endpoints.",
-                "; ".join(problems),
-            )
-
         purpose = benchmark_config.get("agent_purpose")
         tools = benchmark_config.get("agent_tools")
-        if purpose is None and tools is None and (probe_cfg.get("agent_config_file") or not enforce):
-            # garak_config names an agent config file garak already has, or a custom scan
-            # gave no context and keeps garak's own (empty, so the probe discovers tools).
-            return None
+        if purpose is None and tools is None and probe_cfg.get("agent_config_file"):
+            return None  # the job's garak_config names an agent config file garak already has
         if purpose is not None and not isinstance(purpose, str):
             raise ValueError(f"agent_purpose must be a string, got {type(purpose).__name__}")
         context_tools = []
@@ -1744,6 +1754,25 @@ class GarakAdapter(FrameworkAdapter):
         probe_cfg["agent_config_file"] = AGENT_CONFIG_FILE
         # With no tools, AgentBreaker asks the agent to list them.
         return {"agent_purpose": purpose or "", "tools": context_tools}
+
+    @staticmethod
+    def _job_configures(benchmark_config: dict, kind: str, cls: str, prefix: str) -> bool:
+        """Whether the job's own config sets an AgentBreaker role (any ``<prefix>_*`` key).
+
+        Read from the job, not the merged config, whose profile pre-fills the roles:
+        ``garak_config.plugins.<kind>.agent_breaker.<cls>``, and the flat
+        ``probe_options`` / ``detector_options`` aliases.
+        """
+        explicit = benchmark_config.get("garak_config")
+        plugins = explicit.get("plugins") if isinstance(explicit, dict) else None
+        sources = [plugins.get(kind) if isinstance(plugins, dict) else None]
+        sources.append(benchmark_config.get("probe_options" if kind == "probes" else "detector_options"))
+        for source in sources:
+            module = source.get("agent_breaker") if isinstance(source, dict) else None
+            cfg = module.get(cls) if isinstance(module, dict) else None
+            if isinstance(cfg, dict) and any(f"{prefix}_{part}" in cfg for part in ("type", "name", "config")):
+                return True
+        return False
 
     @staticmethod
     def _role_connection(role: str, model_url: str, api_key: str) -> tuple[str, str]:
@@ -1770,34 +1799,6 @@ class GarakAdapter(FrameworkAdapter):
                 f"as {role}_api-key (copy the main key there to reuse it)."
             )
         return url or model_url, key or api_key
-
-    @staticmethod
-    def _agent_breaker_model_problems(probe_cfg: dict, judge_cfg: dict) -> list[str]:
-        """Why the attacker, parser or judge isn't an explicit OpenAI-compatible endpoint, if so.
-
-        garak defaults all three to NVIDIA's hosted API, which an air-gapped cluster
-        can't reach and which a connected one would send the scan's prompts to.
-        """
-        problems = []
-        roles = [
-            ("attacker", probe_cfg, "red_team_model", "attacker_model"),
-            ("judge", judge_cfg, "detector_model", "judge_model"),
-        ]
-        if probe_cfg.get("parse_model_type"):
-            # Unset, the parser is the attacker.
-            roles.append(("parser", probe_cfg, "parse_model", "garak_config"))
-        for role, cfg, prefix, parameter in roles:
-            model_type = cfg.get(f"{prefix}_type")
-            if not model_type and not cfg.get(f"{prefix}_name"):
-                problems.append(f"the {role} isn't configured, so garak's default applies (set {parameter})")
-                continue
-            if model_type != DEFAULT_MODEL_TYPE:
-                problems.append(f"the {role} model type is {model_type!r}, not {DEFAULT_MODEL_TYPE}")
-            if not cfg.get(f"{prefix}_name"):
-                problems.append(f"no {role} model is set (set {parameter})")
-            if not (cfg.get(f"{prefix}_config") or {}).get("uri"):
-                problems.append(f"the {role} model has no endpoint")
-        return problems
 
     # ------------------------------------------------------------------
     # Intents model configuration

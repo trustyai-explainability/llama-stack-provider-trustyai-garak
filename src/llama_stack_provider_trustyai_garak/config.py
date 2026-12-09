@@ -290,7 +290,6 @@ class GarakScanConfig(BaseModel):
                 ),
             ).to_dict(),
             "timeout": AGENT_BREAKER_TIMEOUT_SECONDS,
-            "agent_breaker": True,
         },
     }
 

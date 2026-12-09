@@ -449,7 +449,7 @@ def test_agent_breaker_refuses_garak_vendor_defaults(evalhub: EvalHub, model_ref
 
     assert job["status"]["state"] == "failed", job["status"]
     message = job["status"]["benchmarks"][0]["error_message"]["message"]
-    assert "NVIDIA's hosted API" in message and "set judge_model" in message, message
+    assert "NVIDIA's hosted API" in message and "Set judge_model" in message, message
 
 
 # --------------------------------------------------------------------------- benchmark sweep
