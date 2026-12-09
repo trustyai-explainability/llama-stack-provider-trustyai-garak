@@ -6276,8 +6276,22 @@ class TestAgentBreaker:
             )
         probe, judge = self._roles(config_dict)
         assert (probe["red_team_model_type"], probe["red_team_model_name"]) == ("nim", "openai/gpt-oss-120b")
+        # Found on a cluster: the profile's empty uri and "dummy" key overrode NIM's own endpoint.
+        model_cfg = probe.get("red_team_model_config", {})
+        assert "uri" not in model_cfg and "api_key" not in model_cfg
         assert judge["detector_model_name"] == "jdg"
         assert any("attacker uses nim" in r.getMessage() for r in caplog.records), caplog.text
+
+    def test_an_explicit_vendor_role_keeps_the_endpoint_and_key_it_sets(self, monkeypatch, tmp_path):
+        own = {
+            "red_team_model_type": "nim",
+            "red_team_model_name": "m",
+            "red_team_model_config": {"uri": "https://nim/v1", "api_key": "nvapi-x"},
+        }
+        garak_config = {"plugins": {"probes": {"agent_breaker": {"AgentBreaker": own}}}}
+        config_dict, _ = self._build(monkeypatch, tmp_path, {"judge_model": "jdg", "garak_config": garak_config})
+        model_cfg = self._roles(config_dict)[0]["red_team_model_config"]
+        assert (model_cfg["uri"], model_cfg["api_key"]) == ("https://nim/v1", "nvapi-x")
 
     def test_the_flat_detector_options_alias_counts_as_explicit(self, monkeypatch, tmp_path):
         own_judge = {"detector_model_type": "nim", "detector_model_name": "their-judge"}

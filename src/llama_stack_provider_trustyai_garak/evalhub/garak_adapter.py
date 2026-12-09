@@ -1690,6 +1690,16 @@ class GarakAdapter(FrameworkAdapter):
             model_type = cfg.get(f"{prefix}_type") or DEFAULT_MODEL_TYPE
             cfg[f"{prefix}_type"] = model_type
             if model_type != DEFAULT_MODEL_TYPE:
+                # The profile's placeholders (an empty uri, a "dummy" key) are for its
+                # OpenAI-compatible default; left in, they would override the chosen
+                # generator's own endpoint and key. Values the job set are kept.
+                model_cfg = cfg.get(f"{prefix}_config") or {}
+                if not model_cfg.get("uri"):
+                    model_cfg.pop("uri", None)
+                if str(model_cfg.get("api_key") or "").strip().lower() in _PLACEHOLDER_KEYS:
+                    model_cfg.pop("api_key", None)
+                if model_cfg or f"{prefix}_config" in cfg:
+                    cfg[f"{prefix}_config"] = model_cfg
                 logger.warning(
                     "AgentBreaker's %s uses %s, as the job's garak_config sets it; it may call a vendor-hosted API",
                     role,
