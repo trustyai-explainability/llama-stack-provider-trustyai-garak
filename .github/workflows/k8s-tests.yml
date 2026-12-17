@@ -83,7 +83,7 @@ jobs:
           RUN_ATTEMPT: ${{ github.run_attempt }}
         run: |
           set -euo pipefail
-          permission=$(gh api "repos/${REPO}/collaborators/${ACTOR}/permission" --jq '.permission')
+          permission=$(gh api "repos/${REPO}/collaborators/${ACTOR}/permission" --jq '.permission' 2>/dev/null) || permission=none
           case "${permission}" in
             admin | maintain | write) ;;
             *)
@@ -134,6 +134,10 @@ jobs:
     # are Go builds, and the eval-hub job pulls the provider image and runs the `quick` probe;
     # this is the ceiling for a hang, not an estimate of the run.
     timeout-minutes: 90
+    permissions:
+      contents: read
+      # The pending status below and the gate job's verdict are both commit statuses.
+      statuses: write
     env:
       # The image built from the pull request's checkout, loaded onto the Kind node, and the one
       # the deploy hands the operator (RELATED_IMAGE_ODH_TRUSTYAI_GARAK_LLS_PROVIDER_DSP_IMAGE).
@@ -149,6 +153,23 @@ jobs:
       # The repository the head commit lives in: the fork for a fork pull request.
       GARAK_HEAD_REPO: ${{ needs.authorize.outputs.head_repo }}
     steps:
+      - name: Mark the head as being tested
+        # Pending while the suite runs, so an earlier success for the same head cannot stand in
+        # for a run in progress; the gate job below replaces it with the verdict.
+        env:
+          HEAD_SHA: ${{ needs.authorize.outputs.head_sha }}
+          REPO: ${{ github.repository }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh api "repos/${REPO}/statuses/${HEAD_SHA}" \
+            -f state=pending \
+            -f context="k8s-tests gate" \
+            -f description="The k8s-tests suite is running." \
+            -f target_url="${RUN_URL}" >/dev/null
+          echo "published pending for ${HEAD_SHA}"
+
       - name: Harden the runner (Audit all outbound calls)
         uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
         with:
@@ -160,6 +181,9 @@ jobs:
         # names GARAK_SHA, so both have to be the same commit.
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          # The head repository, which for a fork pull request is the fork: the head SHA lives
+          # there, and the base repository alone cannot resolve it.
+          repository: ${{ needs.authorize.outputs.head_repo }}
           ref: ${{ needs.authorize.outputs.head_sha }}
           persist-credentials: false
 
@@ -346,12 +370,12 @@ jobs:
 
   k8s-tests-gate:
     # The status to require in branch protection: "k8s-tests gate" on the pull request head. It is
-    # published only for an authorized `/ok-to-test` comment, so an unrelated comment or an
-    # unauthorized one changes nothing, and a required status with no result waits until a run.
+    # published only for an authorized `/ok-to-test` comment or a manual dispatch, so an unrelated
+    # comment or an unauthorized one changes nothing, and a required status with no result waits
+    # until a run.
     name: k8s-tests gate
     if: >-
-      always() && github.event_name == 'issue_comment' &&
-      needs.authorize.result == 'success' && needs.authorize.outputs.allowed == 'true'
+      always() && needs.authorize.result == 'success' && needs.authorize.outputs.allowed == 'true'
     needs: [authorize, k8s-tests]
     runs-on: ubuntu-latest
     permissions:

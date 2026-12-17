@@ -8,12 +8,16 @@ name: ok-to-test label
 # The labels are for reading only: admission is the comment, checked in k8s-tests.yml, so a label
 # added by hand does not start the suite.
 #
-# This runs on pull_request_target for new pull requests and on issue_comment for comments. Neither
-# checks out or runs pull request code: the script reads the event payload and calls the labels and
-# permission APIs, and it comes from this repository's default branch. Keep it that way.
+# A new commit on an admitted pull request takes it back to needs-ok-to-test: the suite runs per
+# head, so the admission of one head is not the admission of the next.
+#
+# This runs on pull_request_target for new pull requests and new commits, and on issue_comment for
+# comments. Neither checks out or runs pull request code: the script reads the event payload and
+# calls the labels and permission APIs, and it comes from this repository's default branch. Keep it
+# that way.
 on:
   pull_request_target:
-    types: [opened, reopened]
+    types: [opened, reopened, synchronize]
   issue_comment:
     types: [created]
 
@@ -44,13 +48,20 @@ jobs:
               if (firstLine !== '/ok-to-test') return;
 
               const sender = payload.comment.user.login;
-              const { data: access } = await github.rest.repos.getCollaboratorPermissionLevel({
-                owner,
-                repo,
-                username: sender,
-              });
-              if (!WRITE_ROLES.includes(access.permission)) {
-                core.info(`${sender} has ${access.permission} access; #${payload.issue.number} is not admitted`);
+              let permission = 'none';
+              try {
+                const { data: access } = await github.rest.repos.getCollaboratorPermissionLevel({
+                  owner,
+                  repo,
+                  username: sender,
+                });
+                permission = access.permission;
+              } catch (error) {
+                // A user who is not a collaborator is simply not admitted, not a failure.
+                if (error.status !== 404) throw error;
+              }
+              if (!WRITE_ROLES.includes(permission)) {
+                core.info(`${sender} has ${permission} access; #${payload.issue.number} is not admitted`);
                 return;
               }
 
@@ -66,8 +77,22 @@ jobs:
               return;
             }
 
-            // A new or reopened pull request starts without admission, unless it already has the label.
+            // A new pull request starts without admission, and a new commit takes an admitted one
+            // back: the suite runs per head, so a stale ok-to-test must not survive a push.
             const issue_number = payload.pull_request.number;
+            if (payload.action === 'synchronize') {
+              try {
+                await github.rest.issues.removeLabel({ owner, repo, issue_number, name: OK });
+              } catch (error) {
+                // Already removed by someone else; that is the state we want.
+                if (error.status !== 404) throw error;
+              }
+              await github.rest.issues.addLabels({ owner, repo, issue_number, labels: [NEEDS] });
+              core.info(`new commit on #${issue_number}: back to ${NEEDS}`);
+              return;
+            }
+
+            // A new or reopened pull request starts without admission, unless it already has the label.
             const { data } = await github.rest.issues.listLabelsOnIssue({ owner, repo, issue_number, per_page: 100 });
             const names = new Set(data.map((label) => label.name));
             if (!names.has(OK) && !names.has(NEEDS)) {
