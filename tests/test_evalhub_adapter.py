@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import importlib
 import json
 import sys
@@ -20,6 +21,7 @@ from llama_stack_provider_trustyai_garak.core.config_resolution import (
     resolve_timeout_seconds,
 )
 from llama_stack_provider_trustyai_garak.core.garak_runner import convert_to_avid_report
+from llama_stack_provider_trustyai_garak.evalhub import offline_data
 
 
 def _load_evalhub_garak_adapter(monkeypatch) -> types.ModuleType:
@@ -271,10 +273,12 @@ def test_run_benchmark_job_uses_garak_config_file(monkeypatch, tmp_path):
 
 
 def test_simple_mode_passes_hf_cache_env(monkeypatch, tmp_path):
-    """When hf_cache_path is set, _run_simple passes HF_HUB_CACHE via env to run_garak_scan."""
+    """An explicit hf_cache_path sets HF_HUB_CACHE and pins offline mode (RHAI-137667)."""
     module = _load_evalhub_garak_adapter(monkeypatch)
     adapter = module.GarakAdapter()
     monkeypatch.setenv("GARAK_SCAN_DIR", str(tmp_path))
+    # Isolate auto-detection from the host machine's /test_data.
+    monkeypatch.setattr(offline_data, "TEST_DATA_DIR", tmp_path / "no-test-data")
 
     captured: dict[str, object] = {}
 
@@ -308,14 +312,82 @@ def test_simple_mode_passes_hf_cache_env(monkeypatch, tmp_path):
     )
 
     adapter.run_benchmark_job(job, _Callbacks())
-    assert captured["env"] == {"HF_HUB_CACHE": "/test_data/hf-cache"}
+    assert captured["env"] == {
+        "HF_HUB_CACHE": "/test_data/hf-cache",
+        "HF_HUB_OFFLINE": "1",
+        "TRANSFORMERS_OFFLINE": "1",
+    }
 
 
-def test_simple_mode_no_hf_cache_passes_none_env(monkeypatch, tmp_path):
-    """When hf_cache_path is not set, env=None is passed (default behavior)."""
+def test_simple_mode_auto_detects_offline_test_data(monkeypatch, tmp_path):
+    """A staged offline bundle under /test_data is auto-detected without job parameters (RHAI-137667)."""
     module = _load_evalhub_garak_adapter(monkeypatch)
     adapter = module.GarakAdapter()
     monkeypatch.setenv("GARAK_SCAN_DIR", str(tmp_path))
+
+    # Stage a bundle the way EvalHub mounts test_data_ref: HF cache entries
+    # (both hub/ and legacy root layouts) plus the tiktoken cache.
+    test_data = tmp_path / "test_data"
+    model_dir = test_data / "hub" / "models--garak-llm--roberta_toxicity_classifier"
+    model_dir.mkdir(parents=True)
+    (test_data / "models--garak-llm--refutation_detector_distilbert").mkdir()
+    tiktoken_dir = test_data / "tiktoken"
+    tiktoken_dir.mkdir()
+    (
+        tiktoken_dir
+        / hashlib.sha1(
+            b"https://openaipublic.blob.core.windows.net/encodings/cl100k_base.tiktoken"
+        ).hexdigest()
+    ).write_bytes(b"\x00" * 16)
+    monkeypatch.setattr(offline_data, "TEST_DATA_DIR", test_data)
+
+    captured: dict[str, object] = {}
+
+    def _fake_run_garak_scan(config_file, timeout_seconds, report_prefix, env=None, log_file=None):
+        captured["env"] = env
+        report_prefix.with_suffix(".report.jsonl").write_text("{}", encoding="utf-8")
+        return module.GarakScanResult(returncode=0, stdout="", stderr="", report_prefix=report_prefix)
+
+    monkeypatch.setattr(module, "run_garak_scan", _fake_run_garak_scan)
+    monkeypatch.setattr(module, "convert_to_avid_report", lambda _path: True)
+    monkeypatch.setattr(
+        module.GarakAdapter,
+        "_parse_results",
+        lambda self, result, eval_threshold, art_intents=False: ([], None, 0, {"total_attempts": 0}),
+    )
+
+    class _Callbacks:
+        def report_status(self, _update):
+            return None
+
+        def create_oci_artifact(self, _spec):
+            return SimpleNamespace(reference="oci://ref", digest="sha256:test")
+
+    job = SimpleNamespace(
+        id="offline-test-data-job",
+        benchmark_id="trustyai_garak::avid_ethics",
+        benchmark_index=0,
+        model=SimpleNamespace(url="http://localhost:8000", name="test-model"),
+        parameters={"save_sample_results": False},
+        exports=None,
+    )
+
+    adapter.run_benchmark_job(job, _Callbacks())
+    assert captured["env"] == {
+        "HF_HUB_CACHE": str(test_data / "hub"),
+        "HF_HUB_OFFLINE": "1",
+        "TRANSFORMERS_OFFLINE": "1",
+        "TIKTOKEN_CACHE_DIR": str(tiktoken_dir),
+    }
+
+
+def test_simple_mode_no_hf_cache_passes_none_env(monkeypatch, tmp_path):
+    """When no offline data is staged and hf_cache_path is not set, env=None (default behavior)."""
+    module = _load_evalhub_garak_adapter(monkeypatch)
+    adapter = module.GarakAdapter()
+    monkeypatch.setenv("GARAK_SCAN_DIR", str(tmp_path))
+    # Isolate auto-detection from the host machine's /test_data.
+    monkeypatch.setattr(offline_data, "TEST_DATA_DIR", tmp_path / "no-test-data")
 
     captured: dict[str, object] = {}
 
