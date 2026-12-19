@@ -92,6 +92,7 @@ from ..constants import (
     AGENT_CONTEXT_KEY,
     AGENT_BREAKER_MODEL_DEFAULTS,
 )
+from .offline_data import resolve_offline_env
 
 logger = logging.getLogger(__name__)
 
@@ -522,10 +523,10 @@ class GarakAdapter(FrameworkAdapter):
         config_file = scan_dir / "config.json"
         write_garak_config(config_file, garak_config_dict)
 
-        hf_cache = (config.parameters or {}).get("hf_cache_path", "")
-        if hf_cache:
-            env["HF_HUB_CACHE"] = hf_cache
-            logger.info("Using HF cache from mounted path: %s", hf_cache)
+        # Offline data staged under /test_data (or an explicit hf_cache_path)
+        # keeps disconnected scans from reaching huggingface.co and
+        # openaipublic.blob.core.windows.net (RHAI-137667).
+        env.update(resolve_offline_env((config.parameters or {}).get("hf_cache_path", "")))
 
         callbacks.report_status(JobStatusUpdate(status=JobStatus.RUNNING, phase=JobPhase.RUNNING_EVALUATION))
         logger.info("Running Garak scan for %s", config.benchmark_id)
