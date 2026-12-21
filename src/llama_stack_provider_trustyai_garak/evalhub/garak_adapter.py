@@ -808,8 +808,6 @@ class GarakAdapter(FrameworkAdapter):
         if model_auth_secret:
             logger.info("Using model auth secret: %s", model_auth_secret)
 
-        kfp_client = self._create_kfp_client(kfp_config)
-
         pipeline_args: dict[str, Any] = {
             "config_json": config_json,
             "s3_prefix": s3_prefix,
@@ -835,14 +833,44 @@ class GarakAdapter(FrameworkAdapter):
             pipeline_args["model_auth_secret_name"] = model_auth_secret
 
         disable_cache = as_bool(ip.get("disable_cache", False))
-        run = kfp_client.create_run_from_pipeline_func(
-            evalhub_garak_pipeline,
-            arguments=pipeline_args,
-            run_name=f"evalhub-garak-{config.id}",
-            namespace=kfp_config.namespace,
-            experiment_name=kfp_config.experiment_name,
-            enable_caching=not disable_cache,
-        )
+        from kfp_server_api.exceptions import ApiException
+        from urllib3.exceptions import HTTPError
+
+        try:
+            kfp_client = self._create_kfp_client(kfp_config)
+            run = kfp_client.create_run_from_pipeline_func(
+                evalhub_garak_pipeline,
+                arguments=pipeline_args,
+                run_name=f"evalhub-garak-{config.id}",
+                namespace=kfp_config.namespace,
+                experiment_name=kfp_config.experiment_name,
+                enable_caching=not disable_cache,
+            )
+        except ApiException as exc:
+            namespace = kfp_config.namespace
+            status = exc.status
+            if status == 401:
+                raise RuntimeError(
+                    f"DSP authentication failed (HTTP 401) in namespace {namespace}. "
+                    "Check the evaluation job token and its audience."
+                ) from exc
+            if status == 403:
+                raise RuntimeError(
+                    f"DSP authorization failed (HTTP 403) in namespace {namespace}. "
+                    "Check the evaluation-job ServiceAccount's permissions on "
+                    "datasciencepipelinesapplications/api."
+                ) from exc
+            if status == 404 or isinstance(status, int) and 500 <= status < 600:
+                raise RuntimeError(
+                    f"DSP API returned HTTP {status} in namespace {namespace}. "
+                    "Check that the Data Science Pipelines instance is ready and kfp_url points to its API."
+                ) from exc
+            raise
+        except HTTPError as exc:
+            raise RuntimeError(
+                f"Could not reach the DSP API in namespace {kfp_config.namespace}. "
+                "Check the Data Science Pipelines instance, endpoint, and TLS configuration."
+            ) from exc
 
         kfp_run_id = run.run_id
         logger.info("Submitted KFP run %s", kfp_run_id)
