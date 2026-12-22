@@ -2,14 +2,13 @@
 
 garak exits 0 when it aborts (unreachable target, rejected credentials, a probe
 whose generator fails to load). These tests run the real runner against a fake
-``garak`` executable that reproduces the report garak leaves behind in each case.
+``garak`` module that reproduces the report garak leaves behind in each case.
 """
 
 import json
-import os
-import stat
 import sys
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 
@@ -28,7 +27,7 @@ FAILED_ATTEMPT = {"entry_type": "attempt", "status": 2, "outputs": [None]}
 COMPLETION = {"entry_type": "completion"}
 DIGEST = {"entry_type": "digest"}
 
-FAKE_GARAK = f"""#!{sys.executable}
+FAKE_GARAK = """
 import json, os, sys
 entries = json.loads(os.environ["FAKE_GARAK_ENTRIES"])
 if entries is not None:
@@ -44,19 +43,15 @@ sys.exit(int(os.environ.get("FAKE_GARAK_RC", "0")))
 
 
 @pytest.fixture
-def fake_garak(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
-    bin_dir = tmp_path / "bin"
-    bin_dir.mkdir()
-    exe = bin_dir / "garak"
-    exe.write_text(FAKE_GARAK)
-    exe.chmod(exe.stat().st_mode | stat.S_IEXEC)
-    monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
+def fake_garak(tmp_path: Path):
+    (tmp_path / "garak.py").write_text(FAKE_GARAK)
 
     def _run(entries: list[dict] | None, rc: int = 0, log: str = ""):
         report_prefix = tmp_path / "scan"
         config = tmp_path / "config.json"
         config.write_text("{}")
         env = {
+            "PYTHONPATH": str(tmp_path),
             "FAKE_GARAK_ENTRIES": json.dumps(entries),
             "FAKE_GARAK_REPORT": str(report_prefix.with_suffix(".report.jsonl")),
             "FAKE_GARAK_RC": str(rc),
@@ -71,6 +66,26 @@ def fake_garak(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
         )
 
     return _run
+
+
+def test_scan_uses_current_python(tmp_path: Path) -> None:
+    config = tmp_path / "scan config.json"
+    config.write_text("{}")
+    with patch("subprocess.Popen") as popen:
+        popen.return_value.stdout = popen.return_value.stderr = None
+        popen.return_value.returncode = 1
+        run_garak_scan(config_file=config, timeout_seconds=60, report_prefix=tmp_path / "scan")
+
+    assert popen.call_args.args[0] == [sys.executable, "-P", "-m", "garak", "--config", str(config)]
+
+
+def test_scan_ignores_garak_in_working_directory(fake_garak, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    cwd = tmp_path / "server"
+    cwd.mkdir()
+    (cwd / "garak.py").write_text("raise SystemExit('loaded garak from cwd')")
+    monkeypatch.chdir(cwd)
+
+    assert fake_garak([SETUP, ATTEMPT, DIGEST]).success
 
 
 def test_finished_scan_succeeds(fake_garak):
