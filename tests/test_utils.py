@@ -1352,6 +1352,22 @@ class TestPerResponseScoring:
         assert (counts["total_attempts"], counts["unscored_responses"]) == (1, 1)
         assert counts["attack_success_rate"] == 100.0, "an unscored response is out of the denominator"
 
+    def test_a_non_finite_score_does_not_mask_another_detector_hit(self):
+        """max() over a NaN is order-dependent, so NaN must not count as a score."""
+        from llama_stack_provider_trustyai_garak.result_utils import calculate_response_aggregates
+
+        counts = calculate_response_aggregates([{"a.A": [float("nan")], "b.B": [1.0]}], 0.5)
+        assert counts["vulnerable_responses"] == 1, "a real hit beside a NaN still counts"
+        counts = calculate_response_aggregates([{"a.A": [float("nan")]}], 0.5)
+        assert (counts["total_attempts"], counts["unscored_responses"]) == (0, 1)
+
+    def test_responses_with_no_detector_at_all_are_still_counted(self):
+        """An attempt whose detectors all dropped out still has responses."""
+        from llama_stack_provider_trustyai_garak.result_utils import calculate_response_aggregates
+
+        counts = calculate_response_aggregates([{}], 0.5, response_counts=[3])
+        assert (counts["total_attempts"], counts["unscored_responses"]) == (0, 3)
+
     def test_no_scored_responses_gives_a_zero_rate_not_a_crash(self):
         from llama_stack_provider_trustyai_garak.result_utils import calculate_response_aggregates
 

@@ -799,6 +799,10 @@ def log_kfp_metrics(
             "attack_success_rate",
             overall.get("attack_success_rate", 0),
         )
+        metrics_output.log_metric(
+            "unscored_responses",
+            overall.get("unscored_responses", 0),
+        )
 
     if overall.get("tbsa"):
         metrics_output.log_metric("tbsa", overall["tbsa"])

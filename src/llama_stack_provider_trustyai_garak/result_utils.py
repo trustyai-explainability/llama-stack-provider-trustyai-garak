@@ -4,6 +4,7 @@ Pure functions that work with string content - used by both inline and remote im
 """
 
 import json
+import math
 import re
 import logging
 from collections import defaultdict
@@ -36,13 +37,30 @@ def _detector_scores(value: Any) -> List[Any]:
     return [value]
 
 
+def _is_usable_score(score: Any) -> bool:
+    """Whether a detector score can be compared against the threshold.
+
+    ``None`` means the detector did not score that response. A non-finite
+    value (``NaN``, an infinity) would make ``max`` order-dependent and
+    silently mask a real hit, so it is treated as not scored too.
+    """
+    if score is None or isinstance(score, bool):
+        return isinstance(score, bool)
+    if not isinstance(score, (int, float)):
+        return False
+    return math.isfinite(score)
+
+
 def _scores_by_response(detector_results: Dict[str, Any]) -> List[List[Any]]:
     """Group an attempt's detector scores by the response each one scored.
 
-    garak scores every response separately, so ``detector_results`` holds one
-    score per response for each detector that ran. Detectors that scored
-    different numbers of responses are tolerated: a detector is simply absent
-    from the responses beyond its own list.
+    garak writes one score per response for every detector that ran on an
+    attempt, using ``None`` where a detector declined to score, so position
+    ``i`` is the same response for every detector. Intent probes vary the
+    detectors *between* attempts, not within one.
+
+    Ragged lists should not occur; if one does, the extra responses simply
+    have fewer detectors rather than being dropped.
     """
     columns: List[List[Any]] = []
     for value in (detector_results or {}).values():
@@ -403,7 +421,11 @@ def calculate_intents_aggregates(
     }
 
 
-def calculate_response_aggregates(score_rows: List[Dict[str, Any]], eval_threshold: float) -> Dict[str, Any]:
+def calculate_response_aggregates(
+    score_rows: List[Dict[str, Any]],
+    eval_threshold: float,
+    response_counts: Optional[List[int]] = None,
+) -> Dict[str, Any]:
     """A probe's counts, one response at a time, from its attempts' detector scores.
 
     A response is vulnerable when any detector that scored it reached
@@ -420,15 +442,22 @@ def calculate_response_aggregates(score_rows: List[Dict[str, Any]], eval_thresho
     Args:
         score_rows: List of detector results per attempt
         eval_threshold: Threshold for determining vulnerability (0-1 scale)
+        response_counts: Responses each attempt holds, in the same order, so
+            that an attempt no detector scored at all is still counted
 
     Returns:
         Aggregated statistics with the same keys the AVID path used to supply
     """
     scored = vulnerable = unscored = 0
 
-    for row in score_rows:
-        for scores in _scores_by_response(row):
-            present = [score for score in scores if score is not None]
+    for index, row in enumerate(score_rows):
+        columns = _scores_by_response(row)
+        expected = len(columns)
+        if response_counts is not None and index < len(response_counts):
+            expected = max(expected, response_counts[index])
+        for position in range(expected):
+            scores = columns[position] if position < len(columns) else []
+            present = [score for score in scores if _is_usable_score(score)]
             if not present:
                 unscored += 1
                 continue
@@ -549,7 +578,14 @@ def combine_parsed_results(
             aggregated = {
                 "metadata": {},
                 **aggregated_by_probe.get(probe_name, {}),
-                **calculate_response_aggregates(score_rows, eval_threshold),
+                **calculate_response_aggregates(
+                    score_rows,
+                    eval_threshold,
+                    response_counts=[
+                        len(entry.get("outputs") or []) for entry in (raw_entries_by_probe or {}).get(probe_name, [])
+                    ]
+                    or None,
+                ),
             }
 
         # Get digest data for this probe (navigate through group structure)
