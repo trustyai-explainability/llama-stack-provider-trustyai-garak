@@ -30,9 +30,18 @@ scans stay fully offline (RHAI-137667):
 | `tiktoken/` cache containing `cl100k_base` | `TIKTOKEN_CACHE_DIR` |
 
 An explicit `parameters.hf_cache_path` job parameter overrides the detected
-cache directory. A staged tiktoken cache without the `cl100k_base` entry
-(SHA-1 of its blob URL) logs an actionable warning. Connected jobs without a
-staged bundle keep the default online behavior.
+cache directory. Bundles that stage `models--*` entries in *both* locations
+are merged into a single symlinked cache tree inside the scan's scratch
+directory so every staged model is visible to offline mode. A staged tiktoken
+cache without the `cl100k_base` entry (SHA-1 of its blob URL) fails the job
+with a staging error when the scan explicitly selects garak's `divergence`
+probes (the only probes that load it); otherwise it logs an actionable
+warning, because tag-based selections cannot be resolved statically and
+connected clusters can still download the encoding. Access errors while
+inspecting the `/test_data` mount are logged instead of being treated as
+absent data. Both simple-mode scan paths — plain scans and intents scans —
+resolve the same offline environment. Connected jobs without a staged bundle
+keep the default online behavior.
 
 ## Intents Benchmark (Key Feature)
 
