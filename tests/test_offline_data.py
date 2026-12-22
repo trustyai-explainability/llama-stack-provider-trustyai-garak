@@ -9,9 +9,7 @@ from pathlib import Path
 from llama_stack_provider_trustyai_garak.evalhub import offline_data
 from llama_stack_provider_trustyai_garak.evalhub.offline_data import resolve_offline_env
 
-_CL100K_ENTRY = hashlib.sha1(
-    b"https://openaipublic.blob.core.windows.net/encodings/cl100k_base.tiktoken"
-).hexdigest()
+_CL100K_ENTRY = hashlib.sha1(b"https://openaipublic.blob.core.windows.net/encodings/cl100k_base.tiktoken").hexdigest()
 
 
 def _stage_hf_cache(root: Path, *, under_hub: bool = True) -> Path:

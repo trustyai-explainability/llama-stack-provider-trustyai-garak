@@ -335,9 +335,7 @@ def test_simple_mode_auto_detects_offline_test_data(monkeypatch, tmp_path):
     tiktoken_dir.mkdir()
     (
         tiktoken_dir
-        / hashlib.sha1(
-            b"https://openaipublic.blob.core.windows.net/encodings/cl100k_base.tiktoken"
-        ).hexdigest()
+        / hashlib.sha1(b"https://openaipublic.blob.core.windows.net/encodings/cl100k_base.tiktoken").hexdigest()
     ).write_bytes(b"\x00" * 16)
     monkeypatch.setattr(offline_data, "TEST_DATA_DIR", test_data)
 
