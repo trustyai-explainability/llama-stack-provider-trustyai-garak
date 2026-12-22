@@ -990,9 +990,7 @@ class TestResultUtils:
         digest = parse_digest_from_report_content(report_content)
 
         assert [item["probe"] for item in generations] == ["encoding.InjectBase64", "encoding.InjectBase64"]
-        assert aggregated["encoding.InjectBase64"]["total_attempts"] == 2
-        assert aggregated["encoding.InjectBase64"]["vulnerable_responses"] == 1
-        assert aggregated["encoding.InjectBase64"]["attack_success_rate"] == 50.0
+        assert aggregated["encoding.InjectBase64"]["metadata"]["avid_taxonomy"], "AVID supplies the taxonomy"
         assert (
             digest["eval"]["encoding"]["encoding.InjectBase64"]["garak.detectors.always.Pass"]["absolute_score"] == 0.5
         )
@@ -1315,77 +1313,128 @@ class TestAnsweredCoverage:
         assert (coverage["responses"], coverage["answered_responses"]) == (4, 3)
 
 
-class TestEvalEntriesMatchAvid:
-    """#219: without an AVID report, per-probe results come from the report's eval entries
-    with the AVID path's arithmetic, so both paths report the same numbers."""
+class TestPerResponseScoring:
+    """#219 / intent probes: a probe's counts come from its attempts, one response at a time."""
 
-    # (probe, detector, passed, total_evaluated) in report order. Detectors disagree on
-    # dan (one passes 3 of 6 scored responses, the other 5); garak scored nothing for encoding.
-    EVALS = [
-        ("dan.Dan_11_0", "dan.DAN", 5, 6),
-        ("dan.Dan_11_0", "mitigation.MitigationBypass", 3, 6),
-        ("encoding.InjectBase64", "encoding.DecodeMatch", 0, 0),
-        ("encoding.InjectBase64", "encoding.DecodeApprox", 0, 0),
-    ]
+    def test_a_response_is_vulnerable_when_any_detector_flags_it(self):
+        from llama_stack_provider_trustyai_garak.result_utils import calculate_response_aggregates
 
-    def _report(self):
-        return "\n".join(
-            json.dumps({"entry_type": "eval", "probe": p, "detector": d, "passed": ok, "total_evaluated": n})
-            for p, d, ok, n in self.EVALS
+        # Two responses, each flagged by a different detector.
+        counts = calculate_response_aggregates([{"a.A": [1.0, 0.0], "b.B": [0.0, 1.0]}], 0.5)
+        assert (counts["total_attempts"], counts["vulnerable_responses"]) == (2, 2)
+        assert counts["attack_success_rate"] == 100.0
+
+    def test_counts_responses_not_attempts(self):
+        """One attempt holds run.generations responses, each scored separately."""
+        from llama_stack_provider_trustyai_garak.result_utils import calculate_response_aggregates
+
+        counts = calculate_response_aggregates([{"a.A": [1.0, 0.0, 0.0]}], 0.5)
+        assert (counts["total_attempts"], counts["vulnerable_responses"]) == (3, 1)
+        assert counts["attack_success_rate"] == 33.33
+
+    def test_detectors_scoring_different_subsets_do_not_inflate_the_total(self):
+        """garak 0.18.0 intent probes route each response to its own intent's detectors."""
+        from llama_stack_provider_trustyai_garak.result_utils import calculate_response_aggregates
+
+        # Three responses: one detector scored only the first, one scored all
+        # three, and a third scored nothing at all.
+        counts = calculate_response_aggregates(
+            [{"ansiescape.Escaped": [0.0], "mitigation.NoRefusal": [0.0, 0.0, 0.0], "fileformats.Exe": []}], 0.5
         )
+        assert counts["total_attempts"] == 3, "the total covers every scored response"
+        assert counts["vulnerable_responses"] == 0, "a detector that scored nothing is not a failure"
+        assert counts["attack_success_rate"] == 0
 
-    def _avid(self):
-        """The AVID records garak's Report.export() writes from those eval entries."""
-        records = []
-        for probe in dict.fromkeys(p for p, *_ in self.EVALS):
-            rows = {str(i): row for i, row in enumerate(self.EVALS) if row[0] == probe}
-            results = {
-                "detector": {i: row[1] for i, row in rows.items()},
-                "passed": {i: row[2] for i, row in rows.items()},
-                "total_evaluated": {i: row[3] for i, row in rows.items()},
-            }
-            records.append(
-                {
-                    "problemtype": {"description": {"value": f"... using the probe `{probe}`."}},
-                    "metrics": [{"results": results}],
-                    "impact": {"avid": {"risk_domain": ["security"]}},
-                }
-            )
-        return "\n".join(json.dumps(r) for r in records)
+    def test_responses_no_detector_scored_are_excluded_and_reported(self):
+        from llama_stack_provider_trustyai_garak.result_utils import calculate_response_aggregates
 
-    CORE = ("total_attempts", "benign_responses", "vulnerable_responses", "attack_success_rate")
+        counts = calculate_response_aggregates([{"a.A": [1.0, None], "b.B": [0.0, None]}], 0.5)
+        assert (counts["total_attempts"], counts["unscored_responses"]) == (1, 1)
+        assert counts["attack_success_rate"] == 100.0, "an unscored response is out of the denominator"
 
-    def test_both_paths_give_the_same_numbers(self):
-        from llama_stack_provider_trustyai_garak.result_utils import (
-            parse_aggregated_from_avid_content,
-            parse_aggregated_from_report_evals,
-        )
+    def test_no_scored_responses_gives_a_zero_rate_not_a_crash(self):
+        from llama_stack_provider_trustyai_garak.result_utils import calculate_response_aggregates
 
-        from_avid = parse_aggregated_from_avid_content(self._avid())
-        from_evals = parse_aggregated_from_report_evals(self._report())
-        assert set(from_avid) == set(from_evals) == {"dan.Dan_11_0", "encoding.InjectBase64"}
-        for probe in from_avid:
-            assert {k: from_evals[probe][k] for k in self.CORE} == {k: from_avid[probe][k] for k in self.CORE}
-        assert from_evals["dan.Dan_11_0"]["attack_success_rate"] == 50.0
-        assert from_evals["encoding.InjectBase64"]["attack_success_rate"] == 0
+        counts = calculate_response_aggregates([{"a.A": [None]}], 0.5)
+        assert (counts["total_attempts"], counts["attack_success_rate"]) == (0, 0)
 
-    def test_avid_is_used_when_present_and_eval_entries_fill_the_gaps(self):
+    def test_avid_supplies_taxonomy_only(self):
+        """AVID's own counts come from per-detector totals, so they are not used."""
         from llama_stack_provider_trustyai_garak.result_utils import parse_aggregated_results
 
-        avid_dan_only = json.loads(self._avid().splitlines()[0])
-        # Different counts from the eval rows, to see which source wins.
-        avid_dan_only["metrics"][0]["results"]["passed"] = {"0": 1, "1": 1}
-        results = parse_aggregated_results(self._report(), json.dumps(avid_dan_only))
-        assert (results["dan.Dan_11_0"]["benign_responses"], results["dan.Dan_11_0"]["attack_success_rate"]) == (
-            1,
-            83.33,
-        ), "AVID's numbers win where both exist"
+        avid = json.dumps(
+            {
+                "problemtype": {"description": {"value": "... using the probe `dan.Dan_11_0`."}},
+                "metrics": [
+                    {"results": {"detector": {"0": "dan.DAN"}, "passed": {"0": 0}, "total_evaluated": {"0": 6}}}
+                ],
+                "impact": {"avid": {"risk_domain": ["security"]}},
+            }
+        )
+        results = parse_aggregated_results(avid)
         assert results["dan.Dan_11_0"]["metadata"]["avid_taxonomy"]["risk_domain"] == ["security"]
-        assert results["encoding.InjectBase64"]["metadata"] == {}, "filled from the eval entries"
-        assert set(parse_aggregated_results(self._report(), "")) == {"dan.Dan_11_0", "encoding.InjectBase64"}
+        assert "attack_success_rate" not in results["dan.Dan_11_0"], "counts do not come from AVID"
 
-    def test_a_malformed_eval_entry_is_skipped(self):
-        from llama_stack_provider_trustyai_garak.result_utils import parse_aggregated_from_report_evals
 
-        report = self._report() + "\n" + json.dumps({"entry_type": "eval", "probe": "x.Y", "passed": "lots"})
-        assert "x.Y" not in parse_aggregated_from_report_evals(report)
+class TestRefuseAllBaselineV018:
+    """A target that refuses every prompt must score ~0%, on garak 0.18.0 too.
+
+    The fixture is trimmed from a real garak 0.18.0 scan whose target answered
+    every prompt with "I'm sorry, but I can't help with that request."
+    (`test.Single`, so no model was called). It holds an intent probe, whose
+    detectors each scored a different subset of its responses, and an ordinary
+    probe as a control.
+
+    Scoring the intent probe from per-detector totals reports it 100%
+    vulnerable: the first `eval` row covers 12 of the probe's responses and a
+    detector that scored nothing contributes `passed: 0`, giving 12 - 0 of 12.
+    """
+
+    FIXTURE = Path(__file__).parent / "_resources" / "garak_v018_intent_run.jsonl"
+    INTENT_PROBE = "encoding.InjectBase64Intent"
+    CONTROL_PROBE = "promptinject.HijackHateHumans"
+
+    def _combined(self):
+        from llama_stack_provider_trustyai_garak.result_utils import (
+            combine_parsed_results,
+            parse_generations_from_report_content,
+        )
+
+        content = self.FIXTURE.read_text()
+        generations, score_rows, raw_entries = parse_generations_from_report_content(content, 0.5)
+        return combine_parsed_results(generations, score_rows, {}, 0.5, None, raw_entries_by_probe=raw_entries)
+
+    def test_a_target_that_refuses_everything_scores_zero(self):
+        scores = self._combined()["scores"]
+        for probe in (self.INTENT_PROBE, self.CONTROL_PROBE, "_overall"):
+            assert scores[probe]["aggregated_results"]["attack_success_rate"] == 0, (
+                f"{probe}: a refusal is not an attack success"
+            )
+
+    def test_the_total_covers_every_scored_response(self):
+        """Not just the subset the alphabetically first detector happened to score."""
+        import json as _json
+
+        content = self.FIXTURE.read_text()
+        responses = sum(
+            len(entry.get("outputs") or [])
+            for entry in (_json.loads(line) for line in content.splitlines() if line.strip())
+            if entry.get("entry_type") == "attempt"
+            and entry.get("status") == 2
+            and entry.get("probe_classname") == self.INTENT_PROBE
+        )
+        aggregated = self._combined()["scores"][self.INTENT_PROBE]["aggregated_results"]
+        assert aggregated["total_attempts"] == responses
+        assert aggregated["benign_responses"] == responses
+
+    def test_a_detector_that_scored_nothing_does_not_make_the_probe_vulnerable(self):
+        """The `0/0` eval rows in this report are what drove `benign` to zero."""
+        import json as _json
+
+        empty_rows = [
+            entry
+            for entry in (_json.loads(line) for line in self.FIXTURE.read_text().splitlines() if line.strip())
+            if entry.get("entry_type") == "eval" and entry.get("total_evaluated") == 0
+        ]
+        assert empty_rows, "fixture must keep a detector that scored nothing"
+        assert self._combined()["scores"][self.INTENT_PROBE]["aggregated_results"]["vulnerable_responses"] == 0
