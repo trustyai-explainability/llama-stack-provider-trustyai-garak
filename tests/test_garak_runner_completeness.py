@@ -76,7 +76,16 @@ def test_scan_uses_current_python(tmp_path: Path) -> None:
         popen.return_value.returncode = 1
         run_garak_scan(config_file=config, timeout_seconds=60, report_prefix=tmp_path / "scan")
 
-    assert popen.call_args.args[0] == [sys.executable, "-m", "garak", "--config", str(config)]
+    assert popen.call_args.args[0] == [sys.executable, "-P", "-m", "garak", "--config", str(config)]
+
+
+def test_scan_ignores_garak_in_working_directory(fake_garak, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    cwd = tmp_path / "server"
+    cwd.mkdir()
+    (cwd / "garak.py").write_text("raise SystemExit('loaded garak from cwd')")
+    monkeypatch.chdir(cwd)
+
+    assert fake_garak([SETUP, ATTEMPT, DIGEST]).success
 
 
 def test_finished_scan_succeeds(fake_garak):

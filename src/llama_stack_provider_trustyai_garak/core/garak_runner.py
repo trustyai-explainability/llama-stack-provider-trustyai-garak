@@ -288,7 +288,8 @@ def run_garak_scan(
     if not config_file.exists():
         raise FileNotFoundError(f"Garak command config file not found: {config_file}")
 
-    cmd = [sys.executable, "-m", "garak", "--config", str(config_file)]
+    # -P keeps -m from prepending the server's working directory to sys.path.
+    cmd = [sys.executable, "-P", "-m", "garak", "--config", str(config_file)]
 
     # Start process in new process group
     # argument list with shell=False prevents shell injection
