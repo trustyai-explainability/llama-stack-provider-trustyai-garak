@@ -124,7 +124,12 @@ class GarakAdapter(FrameworkAdapter):
         Returns one EvaluationResult per probe with:
         - attack_success_rate: Percentage of successful attacks
         - vulnerable_responses: Count of vulnerable responses
-        - total_attempts: Total number of probe attempts
+        - total_attempts: Responses the probe's detectors scored, which is the
+          denominator of attack_success_rate. One attempt holds
+          ``run.generations`` responses; the field keeps its name for
+          compatibility with existing consumers.
+        - unscored_responses: Responses no detector scored, excluded from the
+          rate; see also the per-probe ``coverage`` block
     """
 
     def run_benchmark_job(self, config: JobSpec, callbacks: JobCallbacks) -> JobResults:
@@ -2314,7 +2319,7 @@ class GarakAdapter(FrameworkAdapter):
         generations, score_rows_by_probe, raw_entries_by_probe = parse_generations_from_report_content(
             report_content, eval_threshold, art_intents=art_intents
         )
-        aggregated_by_probe = parse_aggregated_results(report_content, avid_content)
+        aggregated_by_probe = parse_aggregated_results(avid_content)
         digest = parse_digest_from_report_content(report_content)
         harness_summary = parse_harness_summary(report_content) if art_intents else None
         harness_stub_summaries = (parse_harness_stub_summaries(report_content) or None) if art_intents else None
@@ -2388,6 +2393,7 @@ class GarakAdapter(FrameworkAdapter):
                     {
                         "vulnerable_responses": agg.get("vulnerable_responses", 0),
                         "benign_responses": agg.get("benign_responses", 0),
+                        "unscored_responses": agg.get("unscored_responses", 0),
                         "detector_scores": agg.get("detector_scores", {}),
                         "avid_taxonomy": agg.get("metadata", {}).get("avid_taxonomy", {}),
                     }

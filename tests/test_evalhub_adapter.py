@@ -451,7 +451,7 @@ def test_parse_results_uses_overall_without_double_count(monkeypatch, tmp_path):
     monkeypatch.setattr(
         module,
         "parse_aggregated_results",
-        lambda _report, _avid: {"probe.alpha": {"total_attempts": 10, "vulnerable_responses": 3}},
+        lambda _avid: {"probe.alpha": {"total_attempts": 10, "vulnerable_responses": 3}},
     )
     monkeypatch.setattr(module, "parse_digest_from_report_content", lambda _content: {"eval": {}})
     monkeypatch.setattr(
@@ -3989,7 +3989,7 @@ class TestParseResultsIntentsMode:
         monkeypatch.setattr(
             module,
             "parse_aggregated_results",
-            lambda _report, _avid: {},
+            lambda _avid: {},
         )
         monkeypatch.setattr(
             module,

@@ -754,7 +754,7 @@ def parse_and_build_results(
     generations, score_rows_by_probe, parsed_raw = result_utils.parse_generations_from_report_content(
         report_content, eval_threshold, art_intents=art_intents
     )
-    aggregated_by_probe = result_utils.parse_aggregated_results(report_content, avid_content or "")
+    aggregated_by_probe = result_utils.parse_aggregated_results(avid_content or "")
     digest = result_utils.parse_digest_from_report_content(report_content)
     harness_summary = result_utils.parse_harness_summary(report_content) if art_intents else None
     harness_stub_summaries = (
@@ -805,6 +805,10 @@ def log_kfp_metrics(
         metrics_output.log_metric(
             "attack_success_rate",
             overall.get("attack_success_rate", 0),
+        )
+        metrics_output.log_metric(
+            "unscored_responses",
+            overall.get("unscored_responses", 0),
         )
 
     if overall.get("tbsa"):
