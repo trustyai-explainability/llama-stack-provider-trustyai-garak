@@ -843,6 +843,31 @@ class TestSetupAndRunGarak:
         assert result.success
         mock_scan.assert_called_once()
 
+    @patch("llama_stack_provider_trustyai_garak.core.garak_runner.convert_to_avid_report")
+    @patch("llama_stack_provider_trustyai_garak.core.garak_runner.run_garak_scan")
+    def test_extra_env_is_passed_to_the_scan(self, mock_scan, mock_avid):
+        """Offline-cache vars (RHAI-137667) reach the subprocess alongside the scan env."""
+        from llama_stack_provider_trustyai_garak.core.garak_runner import GarakScanResult
+
+        scan_dir = Path(tempfile.mkdtemp())
+        mock_result = GarakScanResult(returncode=0, stdout="ok", stderr="", report_prefix=scan_dir / "scan")
+        mock_scan.return_value = mock_result
+        mock_avid.return_value = True
+
+        config = json.dumps({"plugins": {"probes": []}, "reporting": {}})
+        extra_env = {
+            "HF_HUB_CACHE": "/test_data/hub",
+            "HF_HUB_OFFLINE": "1",
+            "TRANSFORMERS_OFFLINE": "1",
+            "TIKTOKEN_CACHE_DIR": "/test_data/tiktoken",
+        }
+        result = setup_and_run_garak(config, None, scan_dir, 300, extra_env=extra_env)
+
+        assert result.success
+        scan_env = mock_scan.call_args.kwargs["env"]
+        for key, value in extra_env.items():
+            assert scan_env[key] == value
+
     @patch("llama_stack_provider_trustyai_garak.core.garak_runner.run_garak_scan")
     def test_failure_raises(self, mock_scan):
         from llama_stack_provider_trustyai_garak.core.garak_runner import GarakScanResult

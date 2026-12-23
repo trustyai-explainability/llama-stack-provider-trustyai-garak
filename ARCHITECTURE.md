@@ -18,6 +18,31 @@ Entry points: `evalhub/garak_adapter.py` → `GarakAdapter.main()`,
 
 Can also be invoked as `python -m llama_stack_provider_trustyai_garak.evalhub`.
 
+### Offline Test Data (Disconnected Clusters)
+
+`evalhub/offline_data.py` detects the `test_data_ref` bundle that EvalHub
+mounts read-only at `/test_data` and pins the environment so simple-mode
+scans stay fully offline (RHAI-137667):
+
+| Staged artifact | Env vars set |
+|-----------------|--------------|
+| `models--*` hub entries under `/test_data/hub` (or at the bundle root, for bundles built before the `copy_cache_glob` pipeline fix) | `HF_HUB_CACHE`, `HF_HUB_OFFLINE=1`, `TRANSFORMERS_OFFLINE=1` |
+| `tiktoken/` cache containing `cl100k_base` | `TIKTOKEN_CACHE_DIR` |
+
+An explicit `parameters.hf_cache_path` job parameter overrides the detected
+cache directory. Bundles that stage `models--*` entries in *both* locations
+are merged into a single symlinked cache tree inside the scan's scratch
+directory so every staged model is visible to offline mode. A staged tiktoken
+cache without the `cl100k_base` entry (SHA-1 of its blob URL) fails the job
+with a staging error when the scan explicitly selects garak's `divergence`
+probes (the only probes that load it); otherwise it logs an actionable
+warning, because tag-based selections cannot be resolved statically and
+connected clusters can still download the encoding. Access errors while
+inspecting the `/test_data` mount are logged instead of being treated as
+absent data. Both simple-mode scan paths — plain scans and intents scans —
+resolve the same offline environment. Connected jobs without a staged bundle
+keep the default online behavior.
+
 ## Intents Benchmark (Key Feature)
 
 The `intents` benchmark uses SDG and adversarial probes for targeted risk assessment:

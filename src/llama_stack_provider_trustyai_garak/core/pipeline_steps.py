@@ -616,6 +616,7 @@ def setup_and_run_garak(
     prompts_csv_path: Path | str | None,
     scan_dir: Path,
     timeout_seconds: int,
+    extra_env: dict[str, str] | None = None,
 ) -> "GarakScanResult":
     """Configure and run a Garak scan with optional intent-stub generation.
 
@@ -623,6 +624,10 @@ def setup_and_run_garak(
     2. If *prompts_csv_path* points to a non-empty CSV, generate intent stubs.
     3. Run ``garak --config ...`` via :func:`core.garak_runner.run_garak_scan`.
     4. Attempt AVID conversion on success.
+
+    *extra_env* is merged over the computed scan environment; the evalhub
+    adapter uses it to pass offline-cache variables (RHAI-137667) so intents
+    scans stay offline on disconnected clusters.
 
     Returns a :class:`GarakScanResult`.  Raises :class:`GarakError` on failure.
     """
@@ -669,6 +674,8 @@ def setup_and_run_garak(
     )
 
     scan_env = {"XDG_DATA_HOME": str(scan_dir / "xdg_data")} if prompts_csv_path is not None else agent_env
+    if extra_env:
+        scan_env = {**(scan_env or {}), **extra_env}
     result = run_garak_scan(
         config_file=config_file,
         timeout_seconds=timeout_seconds,

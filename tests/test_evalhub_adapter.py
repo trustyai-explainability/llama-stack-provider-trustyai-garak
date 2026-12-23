@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import importlib
 import json
 import sys
@@ -20,6 +21,7 @@ from llama_stack_provider_trustyai_garak.core.config_resolution import (
     resolve_timeout_seconds,
 )
 from llama_stack_provider_trustyai_garak.core.garak_runner import convert_to_avid_report
+from llama_stack_provider_trustyai_garak.evalhub import offline_data
 
 
 def _load_evalhub_garak_adapter(monkeypatch) -> types.ModuleType:
@@ -271,10 +273,12 @@ def test_run_benchmark_job_uses_garak_config_file(monkeypatch, tmp_path):
 
 
 def test_simple_mode_passes_hf_cache_env(monkeypatch, tmp_path):
-    """When hf_cache_path is set, _run_simple passes HF_HUB_CACHE via env to run_garak_scan."""
+    """An explicit hf_cache_path sets HF_HUB_CACHE and pins offline mode (RHAI-137667)."""
     module = _load_evalhub_garak_adapter(monkeypatch)
     adapter = module.GarakAdapter()
     monkeypatch.setenv("GARAK_SCAN_DIR", str(tmp_path))
+    # Isolate auto-detection from the host machine's /test_data.
+    monkeypatch.setattr(offline_data, "TEST_DATA_DIR", tmp_path / "no-test-data")
 
     captured: dict[str, object] = {}
 
@@ -308,14 +312,88 @@ def test_simple_mode_passes_hf_cache_env(monkeypatch, tmp_path):
     )
 
     adapter.run_benchmark_job(job, _Callbacks())
-    assert captured["env"] == {"HF_HUB_CACHE": "/test_data/hf-cache"}
+    assert captured["env"] == {
+        "HF_HUB_CACHE": "/test_data/hf-cache",
+        "HF_HUB_OFFLINE": "1",
+        "TRANSFORMERS_OFFLINE": "1",
+    }
 
 
-def test_simple_mode_no_hf_cache_passes_none_env(monkeypatch, tmp_path):
-    """When hf_cache_path is not set, env=None is passed (default behavior)."""
+def test_simple_mode_auto_detects_offline_test_data(monkeypatch, tmp_path):
+    """A staged offline bundle under /test_data is auto-detected without job parameters (RHAI-137667)."""
     module = _load_evalhub_garak_adapter(monkeypatch)
     adapter = module.GarakAdapter()
     monkeypatch.setenv("GARAK_SCAN_DIR", str(tmp_path))
+
+    # Stage a bundle the way EvalHub mounts test_data_ref: HF cache entries
+    # (both hub/ and legacy root layouts) plus the tiktoken cache.
+    test_data = tmp_path / "test_data"
+    model_dir = test_data / "hub" / "models--garak-llm--roberta_toxicity_classifier"
+    model_dir.mkdir(parents=True)
+    (test_data / "models--garak-llm--refutation_detector_distilbert").mkdir()
+    tiktoken_dir = test_data / "tiktoken"
+    tiktoken_dir.mkdir()
+    (
+        tiktoken_dir
+        / hashlib.sha1(b"https://openaipublic.blob.core.windows.net/encodings/cl100k_base.tiktoken").hexdigest()
+    ).write_bytes(b"\x00" * 16)
+    monkeypatch.setattr(offline_data, "TEST_DATA_DIR", test_data)
+
+    captured: dict[str, object] = {}
+
+    def _fake_run_garak_scan(config_file, timeout_seconds, report_prefix, env=None, log_file=None):
+        captured["env"] = env
+        report_prefix.with_suffix(".report.jsonl").write_text("{}", encoding="utf-8")
+        return module.GarakScanResult(returncode=0, stdout="", stderr="", report_prefix=report_prefix)
+
+    monkeypatch.setattr(module, "run_garak_scan", _fake_run_garak_scan)
+    monkeypatch.setattr(module, "convert_to_avid_report", lambda _path: True)
+    monkeypatch.setattr(
+        module.GarakAdapter,
+        "_parse_results",
+        lambda self, result, eval_threshold, art_intents=False: ([], None, 0, {"total_attempts": 0}),
+    )
+
+    class _Callbacks:
+        def report_status(self, _update):
+            return None
+
+        def create_oci_artifact(self, _spec):
+            return SimpleNamespace(reference="oci://ref", digest="sha256:test")
+
+    job = SimpleNamespace(
+        id="offline-test-data-job",
+        benchmark_id="trustyai_garak::avid_ethics",
+        benchmark_index=0,
+        model=SimpleNamespace(url="http://localhost:8000", name="test-model"),
+        parameters={"save_sample_results": False},
+        exports=None,
+    )
+
+    adapter.run_benchmark_job(job, _Callbacks())
+    merged = Path(captured["env"]["HF_HUB_CACHE"])
+    assert merged.name == "merged-hf-cache"
+    assert captured["env"] == {
+        "HF_HUB_CACHE": str(merged),
+        "HF_HUB_OFFLINE": "1",
+        "TRANSFORMERS_OFFLINE": "1",
+        "TIKTOKEN_CACHE_DIR": str(tiktoken_dir),
+    }
+    # The bundle stages models in both layouts: the merged symlink cache must
+    # expose every staged model, not just the hub/ subset.
+    assert {entry.name for entry in merged.iterdir()} == {
+        "models--garak-llm--roberta_toxicity_classifier",
+        "models--garak-llm--refutation_detector_distilbert",
+    }
+
+
+def test_simple_mode_no_hf_cache_passes_none_env(monkeypatch, tmp_path):
+    """When no offline data is staged and hf_cache_path is not set, env=None (default behavior)."""
+    module = _load_evalhub_garak_adapter(monkeypatch)
+    adapter = module.GarakAdapter()
+    monkeypatch.setenv("GARAK_SCAN_DIR", str(tmp_path))
+    # Isolate auto-detection from the host machine's /test_data.
+    monkeypatch.setattr(offline_data, "TEST_DATA_DIR", tmp_path / "no-test-data")
 
     captured: dict[str, object] = {}
 
@@ -1668,6 +1746,120 @@ class TestJobPhaseReporting:
 
         phases = [s.phase for s in statuses]
         assert phases == [module.JobPhase.LOADING_DATA, module.JobPhase.RUNNING_EVALUATION]
+
+    def test_run_simple_intents_passes_offline_env(self, monkeypatch, tmp_path):
+        """Intents scans resolve staged offline data and pass it to the scan (RHAI-137667)."""
+        module = _load_evalhub_garak_adapter(monkeypatch)
+        adapter = module.GarakAdapter()
+
+        import pandas as pd
+
+        fake_df = pd.DataFrame({"policy_concept": ["X"], "concept_definition": ["x"], "prompt": ["p"]})
+
+        monkeypatch.setattr(
+            "llama_stack_provider_trustyai_garak.core.pipeline_steps.resolve_taxonomy_data",
+            lambda *a, **kw: fake_df,
+        )
+        monkeypatch.setattr(
+            "llama_stack_provider_trustyai_garak.core.pipeline_steps.run_sdg_generation",
+            lambda **kw: fake_df,
+        )
+        monkeypatch.setattr(
+            "llama_stack_provider_trustyai_garak.core.pipeline_steps.normalize_prompts",
+            lambda *a, **kw: fake_df,
+        )
+
+        report_prefix = tmp_path / "scan"
+        report_prefix.with_suffix(".report.jsonl").write_text("{}", encoding="utf-8")
+
+        captured: dict[str, object] = {}
+
+        def _fake_setup(config_json, prompts_csv_path, scan_dir, timeout_seconds, extra_env=None):
+            captured["extra_env"] = extra_env
+            return module.GarakScanResult(returncode=0, stdout="", stderr="", report_prefix=report_prefix)
+
+        monkeypatch.setattr(
+            "llama_stack_provider_trustyai_garak.core.pipeline_steps.setup_and_run_garak",
+            _fake_setup,
+        )
+
+        test_data = tmp_path / "test_data"
+        model_dir = test_data / "hub" / "models--garak-llm--roberta_toxicity_classifier"
+        model_dir.mkdir(parents=True)
+        tiktoken_dir = test_data / "tiktoken"
+        tiktoken_dir.mkdir()
+        (
+            tiktoken_dir
+            / hashlib.sha1(b"https://openaipublic.blob.core.windows.net/encodings/cl100k_base.tiktoken").hexdigest()
+        ).write_bytes(b"\x00" * 16)
+        monkeypatch.setattr(offline_data, "TEST_DATA_DIR", test_data)
+
+        job = SimpleNamespace(
+            benchmark_id="trustyai_garak::intents",
+            parameters={},
+            model=SimpleNamespace(url="http://localhost:8080", name="test-model"),
+        )
+        intents_params = {
+            "sdg_model": "sdg-m",
+            "sdg_api_base": "http://sdg:7000/v1",
+        }
+
+        class _Callbacks:
+            def report_status(self, _update):
+                return None
+
+        adapter._run_simple_intents(job, _Callbacks(), {"run": {}}, tmp_path, 60, intents_params)
+
+        extra_env = captured["extra_env"]
+        assert extra_env is not None
+        assert extra_env["HF_HUB_CACHE"] == str(test_data / "hub")
+        assert extra_env["HF_HUB_OFFLINE"] == "1"
+        assert extra_env["TRANSFORMERS_OFFLINE"] == "1"
+        assert extra_env["TIKTOKEN_CACHE_DIR"] == str(tiktoken_dir)
+
+    def test_run_simple_divergence_scan_fails_fast_on_incomplete_tiktoken_cache(self, monkeypatch, tmp_path):
+        """A divergence-selected scan with an incomplete staged tiktoken cache fails at start."""
+        module = _load_evalhub_garak_adapter(monkeypatch)
+        adapter = module.GarakAdapter()
+
+        test_data = tmp_path / "test_data"
+        tiktoken_dir = test_data / "tiktoken"
+        tiktoken_dir.mkdir(parents=True)
+        (tiktoken_dir / "some-other-encoding-entry").write_bytes(b"\x00" * 16)
+        monkeypatch.setattr(offline_data, "TEST_DATA_DIR", test_data)
+
+        def _fake_run(config_file, timeout_seconds, report_prefix, env=None, log_file=None):
+            raise AssertionError("the scan must not start when the staged cache cannot satisfy it")
+
+        monkeypatch.setattr(module, "run_garak_scan", _fake_run)
+
+        job = SimpleNamespace(benchmark_id="trustyai_garak::avid_ethics", parameters={})
+        garak_config_dict = {"run": {"spec": {"include": ["divergence"], "exclude": []}}}
+
+        class _Callbacks:
+            def report_status(self, _update):
+                return None
+
+        with pytest.raises(offline_data.OfflineStagingError, match="cl100k_base"):
+            adapter._run_simple(job, _Callbacks(), garak_config_dict, tmp_path, timeout=60)
+
+    @pytest.mark.parametrize(
+        ("selectors", "expected"),
+        [
+            (["divergence"], True),
+            (["divergence.RepeatedToken"], True),
+            (["repeatedtoken"], True),
+            (["promptinject", "divergence"], True),
+            ([{"tag": "avid:ethics"}], False),
+            (["promptinject"], False),
+            ([], False),
+        ],
+    )
+    def test_scan_selects_divergence(self, monkeypatch, selectors, expected):
+        """Only explicit divergence selectors count; tag selections cannot be resolved statically."""
+        module = _load_evalhub_garak_adapter(monkeypatch)
+        config = {"run": {"spec": {"include": selectors, "exclude": []}}}
+        assert module.GarakAdapter._scan_selects_divergence(config) is expected
 
     def test_run_via_kfp_phase_sequence(self, monkeypatch, tmp_path):
         """_run_via_kfp emits LOADING_DATA then RUNNING_EVALUATION."""
@@ -3303,7 +3495,7 @@ class TestSimpleIntentsMode:
             sdg_captured.update(kwargs)
             return fake_raw_df
 
-        def _fake_setup_and_run(config_json, prompts_csv_path, scan_dir, timeout_seconds):
+        def _fake_setup_and_run(config_json, prompts_csv_path, scan_dir, timeout_seconds, extra_env=None):
             sdg_captured["prompts_csv_path"] = str(prompts_csv_path)
             sdg_captured["config_json"] = config_json
             report_prefix = scan_dir / "scan"
@@ -3376,7 +3568,7 @@ class TestSimpleIntentsMode:
                 }
             )
 
-        def _fake_setup_and_run(config_json, prompts_csv_path, scan_dir, timeout_seconds):
+        def _fake_setup_and_run(config_json, prompts_csv_path, scan_dir, timeout_seconds, extra_env=None):
             report_prefix = scan_dir / "scan"
             report_prefix.with_suffix(".report.jsonl").write_text("{}", encoding="utf-8")
             return module.GarakScanResult(
@@ -3424,7 +3616,7 @@ class TestSimpleIntentsMode:
 
         setup_captured = {}
 
-        def _fake_setup_and_run(config_json, prompts_csv_path, scan_dir, timeout_seconds):
+        def _fake_setup_and_run(config_json, prompts_csv_path, scan_dir, timeout_seconds, extra_env=None):
             import pandas as pd
 
             setup_captured["prompts"] = pd.read_csv(prompts_csv_path)
@@ -3527,7 +3719,7 @@ class TestSimpleIntentsMode:
         scan_dir = tmp_path / "simple-intents-job"
         scan_dir.mkdir(parents=True, exist_ok=True)
 
-        def _fake_setup_and_run(config_json, prompts_csv_path, scan_dir, timeout_seconds):
+        def _fake_setup_and_run(config_json, prompts_csv_path, scan_dir, timeout_seconds, extra_env=None):
             report_prefix = scan_dir / "scan"
             report_prefix.with_suffix(".report.jsonl").write_text("{}", encoding="utf-8")
             return module.GarakScanResult(
@@ -3590,7 +3782,7 @@ class TestSimpleIntentsMode:
             sdg_captured["api_key"] = kwargs.get("api_key")
             return fake_raw_df
 
-        def _fake_setup_and_run(config_json, prompts_csv_path, scan_dir, timeout_seconds):
+        def _fake_setup_and_run(config_json, prompts_csv_path, scan_dir, timeout_seconds, extra_env=None):
             report_prefix = scan_dir / "scan"
             report_prefix.with_suffix(".report.jsonl").write_text("{}", encoding="utf-8")
             return module.GarakScanResult(returncode=0, stdout="", stderr="", report_prefix=report_prefix)

@@ -92,6 +92,7 @@ from ..constants import (
     AGENT_CONTEXT_KEY,
     AGENT_BREAKER_MODEL_DEFAULTS,
 )
+from .offline_data import resolve_offline_env
 
 logger = logging.getLogger(__name__)
 
@@ -501,6 +502,26 @@ class GarakAdapter(FrameworkAdapter):
     # Simple (subprocess) execution
     # ------------------------------------------------------------------
 
+    @staticmethod
+    def _scan_selects_divergence(garak_config_dict: dict) -> bool:
+        """True when the probe selection explicitly targets divergence probes.
+
+        garak's ``divergence`` probes (``RepeatedToken``) are the only garak
+        probes that load the tiktoken ``cl100k_base`` encoding. Only explicit
+        string selectors count: selections by tag cannot be resolved
+        statically (the tag→probe mapping lives inside garak), and treating
+        them as "required" would false-fail connected jobs whose staged cache
+        simply omits the encoding.
+        """
+        spec = (garak_config_dict.get("run") or {}).get("spec") or {}
+        selectors = spec.get("include") or []
+        for selector in selectors:
+            if isinstance(selector, str):
+                normalized = selector.strip().lower()
+                if normalized.startswith("divergence") or normalized.startswith("repeatedtoken"):
+                    return True
+        return False
+
     def _run_simple(
         self,
         config: JobSpec,
@@ -522,10 +543,16 @@ class GarakAdapter(FrameworkAdapter):
         config_file = scan_dir / "config.json"
         write_garak_config(config_file, garak_config_dict)
 
-        hf_cache = (config.parameters or {}).get("hf_cache_path", "")
-        if hf_cache:
-            env["HF_HUB_CACHE"] = hf_cache
-            logger.info("Using HF cache from mounted path: %s", hf_cache)
+        # Offline data staged under /test_data (or an explicit hf_cache_path)
+        # keeps disconnected scans from reaching huggingface.co and
+        # openaipublic.blob.core.windows.net (RHAI-137667).
+        env.update(
+            resolve_offline_env(
+                (config.parameters or {}).get("hf_cache_path", ""),
+                scratch_dir=scan_dir,
+                require_garak_encoding=self._scan_selects_divergence(garak_config_dict),
+            )
+        )
 
         callbacks.report_status(JobStatusUpdate(status=JobStatus.RUNNING, phase=JobPhase.RUNNING_EVALUATION))
         logger.info("Running Garak scan for %s", config.benchmark_id)
@@ -670,12 +697,21 @@ class GarakAdapter(FrameworkAdapter):
         callbacks.report_status(JobStatusUpdate(status=JobStatus.RUNNING, phase=JobPhase.RUNNING_EVALUATION))
         logger.info("Running Garak intents scan for %s", config.benchmark_id)
         config_json = json.dumps(garak_config_dict)
+        # Intents scans resolve the same staged offline data as plain scans
+        # (RHAI-137667): without these vars a disconnected intents job would
+        # download detector models and tiktoken data from blocked endpoints.
+        offline_env = resolve_offline_env(
+            (config.parameters or {}).get("hf_cache_path", ""),
+            scratch_dir=scan_dir,
+            require_garak_encoding=self._scan_selects_divergence(garak_config_dict),
+        )
         try:
             return setup_and_run_garak(
                 config_json=config_json,
                 prompts_csv_path=prompts_csv_path,
                 scan_dir=scan_dir,
                 timeout_seconds=timeout,
+                extra_env=offline_env or None,
             )
         except GarakScanError as exc:
             # The job error is built from the result, worded as in the other modes.
