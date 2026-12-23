@@ -25,6 +25,8 @@ import math
 import os
 import shutil
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from copy import deepcopy
 from dataclasses import replace
 from datetime import UTC, datetime
@@ -101,6 +103,42 @@ _PLACEHOLDER_KEYS = {"", "dummy", "__from_env__", "***"}
 
 # Probes named in a min_answered_ratio failure message.
 _MAX_PROBES_IN_MESSAGE = 5
+
+
+@contextmanager
+def _dsp_api_diagnostics(namespace: str) -> Iterator[None]:
+    from kfp_server_api.exceptions import ApiException
+    from urllib3.exceptions import HTTPError
+
+    unreachable = (
+        f"Could not reach the DSP API in namespace {namespace}. "
+        "Check that a Data Science Pipelines instance is running and verify kfp_url and TLS configuration."
+    )
+    try:
+        yield
+    except ApiException as exc:
+        status = exc.status
+        if status == 0:
+            raise RuntimeError(unreachable) from exc
+        if status == 401:
+            raise RuntimeError(
+                f"DSP authentication failed (HTTP 401) in namespace {namespace}. "
+                "Check the evaluation job token and its audience."
+            ) from exc
+        if status == 403:
+            raise RuntimeError(
+                f"DSP authorization failed (HTTP 403) in namespace {namespace}. "
+                "Check the evaluation-job ServiceAccount's permissions on "
+                "datasciencepipelinesapplications/api. The grant only applies in the job's own namespace."
+            ) from exc
+        if status == 404 or (isinstance(status, int) and 500 <= status < 600):
+            raise RuntimeError(
+                f"DSP API returned HTTP {status} in namespace {namespace}. "
+                "Check that a Data Science Pipelines instance is running and kfp_url points to its API."
+            ) from exc
+        raise
+    except HTTPError as exc:
+        raise RuntimeError(unreachable) from exc
 
 
 class GarakAdapter(FrameworkAdapter):
@@ -833,10 +871,7 @@ class GarakAdapter(FrameworkAdapter):
             pipeline_args["model_auth_secret_name"] = model_auth_secret
 
         disable_cache = as_bool(ip.get("disable_cache", False))
-        from kfp_server_api.exceptions import ApiException
-        from urllib3.exceptions import HTTPError
-
-        try:
+        with _dsp_api_diagnostics(kfp_config.namespace):
             kfp_client = self._create_kfp_client(kfp_config)
             run = kfp_client.create_run_from_pipeline_func(
                 evalhub_garak_pipeline,
@@ -846,31 +881,6 @@ class GarakAdapter(FrameworkAdapter):
                 experiment_name=kfp_config.experiment_name,
                 enable_caching=not disable_cache,
             )
-        except ApiException as exc:
-            namespace = kfp_config.namespace
-            status = exc.status
-            if status == 401:
-                raise RuntimeError(
-                    f"DSP authentication failed (HTTP 401) in namespace {namespace}. "
-                    "Check the evaluation job token and its audience."
-                ) from exc
-            if status == 403:
-                raise RuntimeError(
-                    f"DSP authorization failed (HTTP 403) in namespace {namespace}. "
-                    "Check the evaluation-job ServiceAccount's permissions on "
-                    "datasciencepipelinesapplications/api."
-                ) from exc
-            if status == 404 or isinstance(status, int) and 500 <= status < 600:
-                raise RuntimeError(
-                    f"DSP API returned HTTP {status} in namespace {namespace}. "
-                    "Check that the Data Science Pipelines instance is ready and kfp_url points to its API."
-                ) from exc
-            raise
-        except HTTPError as exc:
-            raise RuntimeError(
-                f"Could not reach the DSP API in namespace {kfp_config.namespace}. "
-                "Check the Data Science Pipelines instance, endpoint, and TLS configuration."
-            ) from exc
 
         kfp_run_id = run.run_id
         logger.info("Submitted KFP run %s", kfp_run_id)
@@ -882,6 +892,7 @@ class GarakAdapter(FrameworkAdapter):
             callbacks,
             kfp_config.poll_interval_seconds,
             timeout=poll_timeout,
+            namespace=kfp_config.namespace,
         )
 
         timed_out = final_state == "TIMED_OUT"
@@ -1032,6 +1043,8 @@ class GarakAdapter(FrameworkAdapter):
         callbacks: JobCallbacks,
         poll_interval: int,
         timeout: int = 0,
+        *,
+        namespace: str,
     ) -> tuple[str, Any]:
         """Poll a KFP run until it reaches a terminal state or times out.
 
@@ -1047,7 +1060,8 @@ class GarakAdapter(FrameworkAdapter):
         terminal_states = {"SUCCEEDED", "FAILED", "SKIPPED", "CANCELED", "CANCELING"}
         deadline = (time.monotonic() + timeout) if timeout > 0 else None
         while True:
-            run = kfp_client.get_run(run_id)
+            with _dsp_api_diagnostics(namespace):
+                run = kfp_client.get_run(run_id)
             state = run.state or "UNKNOWN"
             logger.info("KFP run %s state: %s", run_id, state)
 

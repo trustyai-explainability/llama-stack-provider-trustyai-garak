@@ -1545,6 +1545,40 @@ class TestReadS3FromModelAuth:
 class TestPollKFPRun:
     """Tests for _poll_kfp_run static method."""
 
+    @pytest.mark.parametrize(
+        ("status", "message"),
+        [
+            (0, "Could not reach the DSP API"),
+            (401, "DSP authentication failed"),
+            (403, "DSP authorization failed"),
+            (502, "DSP API returned HTTP 502"),
+            (503, "DSP API returned HTTP 503"),
+        ],
+    )
+    def test_polling_reports_dsp_diagnostics(self, monkeypatch, status, message):
+        from kfp_server_api.exceptions import ApiException
+
+        module = _load_evalhub_garak_adapter(monkeypatch)
+        error = ApiException(status=status)
+        calls = []
+
+        def get_run(run_id):
+            calls.append(run_id)
+            raise error
+
+        with pytest.raises(RuntimeError, match=message) as caught:
+            module.GarakAdapter._poll_kfp_run(
+                SimpleNamespace(get_run=get_run),
+                "run-123",
+                SimpleNamespace(),
+                poll_interval=0,
+                namespace="test-tenant",
+            )
+
+        assert "test-tenant" in str(caught.value)
+        assert caught.value.__cause__ is error
+        assert calls == ["run-123"]
+
     def test_returns_on_succeeded(self, monkeypatch):
         module = _load_evalhub_garak_adapter(monkeypatch)
 
@@ -1572,6 +1606,7 @@ class TestPollKFPRun:
             "run-123",
             callbacks,
             poll_interval=0,
+            namespace="test-tenant",
         )
         assert state == "SUCCEEDED"
         assert final_run.state == "SUCCEEDED", "the last get_run response, for the adapter to read"
@@ -1594,6 +1629,7 @@ class TestPollKFPRun:
             "run-456",
             _Callbacks(),
             poll_interval=0,
+            namespace="test-tenant",
         )
         assert state == "FAILED"
         assert final_run.state == "FAILED"
@@ -1623,6 +1659,7 @@ class TestPollKFPRun:
             "run-789",
             callbacks,
             poll_interval=0,
+            namespace="test-tenant",
         )
         assert state == terminal_state
         assert call_count["n"] == 1
@@ -1648,6 +1685,7 @@ class TestPollKFPRun:
             "run-timeout",
             _Callbacks(),
             poll_interval=0,
+            namespace="test-tenant",
             timeout=100,
         )
         assert state == "TIMED_OUT"
