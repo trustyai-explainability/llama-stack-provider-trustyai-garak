@@ -6004,6 +6004,23 @@ class TestKFPFailureReporting:
         assert message.endswith(f"The run's files are at s3://{self.BUCKET}/{self.PREFIX}")
         assert statuses[-1].error_message.message == message
 
+    @pytest.mark.parametrize(
+        "failed_step, prefix",
+        [(None, "Garak scan failed: "), ("sdg-generate", "KFP step sdg-generate failed: ")],
+    )
+    def test_job_error_keeps_traceback_tail(self, monkeypatch, tmp_path, failed_step, prefix):
+        from llama_stack_provider_trustyai_garak.core.garak_runner import MAX_STDERR_CHARS, GarakScanResult
+
+        traceback = 'Traceback (most recent call last):\n  File "scan.py", line 7\nValueError: bad model\n'
+        stderr = "progress\n" * 100 + traceback
+        failed = GarakScanResult(1, "", stderr, tmp_path / "scan", failed_step=failed_step)
+
+        message, statuses = self._job_error(monkeypatch, tmp_path, failed)
+        assert message.endswith(traceback)
+        assert message.startswith(prefix + "…")
+        assert len(message) == len(prefix) + MAX_STDERR_CHARS
+        assert statuses[-1].error_message.message == message
+
     def test_job_error_for_another_step_names_it(self, monkeypatch, tmp_path):
         from llama_stack_provider_trustyai_garak.core.garak_runner import GarakScanResult
 

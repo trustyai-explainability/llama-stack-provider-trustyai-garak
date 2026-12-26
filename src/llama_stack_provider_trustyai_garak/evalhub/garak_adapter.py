@@ -56,7 +56,6 @@ from ..core.config_resolution import (
     resolve_timeout_seconds,
 )
 from ..core.garak_runner import (
-    MAX_STDERR_CHARS,
     GarakScanResult,
     _extract_scan_log_issues,
     convert_to_avid_report,
@@ -205,11 +204,11 @@ class GarakAdapter(FrameworkAdapter):
                 if result.timed_out:
                     error_msg = f"Scan timed out after {timeout} seconds"
                 elif result.failed_step:
-                    error_msg = f"KFP step {result.failed_step} failed: {result.stderr[:MAX_STDERR_CHARS]}"
+                    error_msg = f"KFP step {result.failed_step} failed: {result.stderr_excerpt()}"
                 elif result.incomplete_reason:
                     error_msg = f"Garak scan incomplete: {result.incomplete_reason}"
                 elif result.stderr:
-                    error_msg = f"Garak scan failed: {result.stderr[:MAX_STDERR_CHARS]}"
+                    error_msg = f"Garak scan failed: {result.stderr_excerpt()}"
                 elif result.returncode:
                     error_msg = f"Garak scan failed with exit code {result.returncode} and no stderr"
                 else:

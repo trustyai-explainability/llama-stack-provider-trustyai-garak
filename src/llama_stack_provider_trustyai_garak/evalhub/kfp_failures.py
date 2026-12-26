@@ -21,7 +21,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Iterator
 
-from ..core.garak_runner import MAX_STDERR_CHARS, GarakScanResult
+from ..core.garak_runner import GarakScanResult
 
 logger = logging.getLogger(__name__)
 
@@ -58,7 +58,7 @@ def failure_record(step: str, exc: BaseException) -> dict[str, Any]:
             "returncode": result.returncode,
             "timed_out": result.timed_out,
             "incomplete_reason": result.incomplete_reason,
-            "stderr": result.stderr[:MAX_STDERR_CHARS] if result.stderr else "",
+            "stderr": result.stderr_excerpt(),
             "log_errors": result.log_errors,
         }
     return record
