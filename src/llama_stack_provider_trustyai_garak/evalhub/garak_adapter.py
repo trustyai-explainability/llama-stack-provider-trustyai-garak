@@ -203,10 +203,14 @@ class GarakAdapter(FrameworkAdapter):
             if not result.success:
                 if result.timed_out:
                     error_msg = f"Scan timed out after {timeout} seconds"
+                    if result.stderr:
+                        error_msg += f": {result.stderr_excerpt()}"
                 elif result.failed_step:
                     error_msg = f"KFP step {result.failed_step} failed: {result.stderr_excerpt()}"
                 elif result.incomplete_reason:
                     error_msg = f"Garak scan incomplete: {result.incomplete_reason}"
+                    if result.stderr:
+                        error_msg += f": {result.stderr_excerpt()}"
                 elif result.stderr:
                     error_msg = f"Garak scan failed: {result.stderr_excerpt()}"
                 elif result.returncode:

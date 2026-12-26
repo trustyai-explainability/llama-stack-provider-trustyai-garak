@@ -892,6 +892,28 @@ class TestSetupAndRunGarak:
         assert message.startswith(prefix + "…")
         assert len(message) == len(prefix) + MAX_STDERR_CHARS
 
+    @pytest.mark.parametrize(
+        "kwargs, prefix",
+        [
+            ({"incomplete_reason": "every request failed"}, "Garak scan incomplete: every request failed: "),
+            ({"timed_out": True}, "Garak scan failed (rc=1, timed_out=True): "),
+        ],
+        ids=["incomplete", "timeout"],
+    )
+    @patch("llama_stack_provider_trustyai_garak.core.garak_runner.run_garak_scan")
+    def test_incomplete_or_timeout_keeps_traceback_tail(self, mock_scan, tmp_path, kwargs, prefix):
+        """The incomplete/timeout wording must not hide stderr's final exception."""
+        traceback = 'Traceback (most recent call last):\n  File "scan.py", line 7\nValueError: bad model\n'
+        stderr = "progress\n" * 100 + traceback
+        mock_scan.return_value = GarakScanResult(1, "", stderr, tmp_path / "scan", **kwargs)
+
+        with pytest.raises(GarakError) as raised:
+            setup_and_run_garak(json.dumps({"plugins": {}}), None, tmp_path, 300)
+        message = str(raised.value)
+        assert message.endswith(traceback)
+        assert message.startswith(prefix + "…")
+        assert len(message) == len(prefix) + MAX_STDERR_CHARS
+
     @patch("llama_stack_provider_trustyai_garak.core.garak_runner.run_garak_scan")
     def test_incomplete_scan_is_not_reported_as_a_crash(self, mock_scan):
         """garak exited 0 but did not finish: the message names the reason, not 'failed (rc=0)'."""

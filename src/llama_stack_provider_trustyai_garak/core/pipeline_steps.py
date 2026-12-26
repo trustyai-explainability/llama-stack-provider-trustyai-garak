@@ -699,6 +699,8 @@ def setup_and_run_garak(
         if result.incomplete_reason:
             # garak exited 0, so "failed (rc=0)" would read like a crash.
             error_msg = f"Garak scan incomplete: {result.incomplete_reason}"
+            if result.stderr:
+                error_msg += f": {result.stderr_excerpt()}"
         else:
             error_msg = (
                 f"Garak scan failed (rc={result.returncode}, "
