@@ -10,6 +10,7 @@ import pandas as pd
 import pytest
 
 from llama_stack_provider_trustyai_garak.core.garak_runner import (
+    MAX_STDERR_CHARS,
     GarakScanResult,
     _extract_scan_log_issues,
 )
@@ -868,22 +869,50 @@ class TestSetupAndRunGarak:
         for key, value in extra_env.items():
             assert scan_env[key] == value
 
+    @pytest.mark.parametrize("stderr", ["", "error occurred", "x" * MAX_STDERR_CHARS], ids=["empty", "short", "limit"])
     @patch("llama_stack_provider_trustyai_garak.core.garak_runner.run_garak_scan")
-    def test_failure_raises(self, mock_scan):
-        from llama_stack_provider_trustyai_garak.core.garak_runner import GarakScanResult
+    def test_failure_raises(self, mock_scan, tmp_path, stderr):
+        mock_scan.return_value = GarakScanResult(1, "", stderr, tmp_path / "scan")
 
-        scan_dir = Path(tempfile.mkdtemp())
-        mock_result = GarakScanResult(
-            returncode=1,
-            stdout="",
-            stderr="error occurred",
-            report_prefix=scan_dir / "scan",
-        )
-        mock_scan.return_value = mock_result
+        with pytest.raises(GarakError) as raised:
+            setup_and_run_garak(json.dumps({"plugins": {}}), None, tmp_path, 300)
+        assert str(raised.value) == f"Garak scan failed (rc=1, timed_out=False): {stderr or 'no stderr'}"
 
-        config = json.dumps({"plugins": {"probes": []}, "reporting": {}})
-        with pytest.raises(GarakError, match="Garak scan failed"):
-            setup_and_run_garak(config, None, scan_dir, 300)
+    @patch("llama_stack_provider_trustyai_garak.core.garak_runner.run_garak_scan")
+    def test_failure_keeps_traceback_tail(self, mock_scan, tmp_path):
+        traceback = 'Traceback (most recent call last):\n  File "scan.py", line 7\nValueError: bad model\n'
+        stderr = "progress\n" * 100 + traceback
+        mock_scan.return_value = GarakScanResult(1, "", stderr, tmp_path / "scan")
+
+        with pytest.raises(GarakError) as raised:
+            setup_and_run_garak(json.dumps({"plugins": {}}), None, tmp_path, 300)
+        prefix = "Garak scan failed (rc=1, timed_out=False): "
+        message = str(raised.value)
+        assert message.endswith(traceback)
+        assert message.startswith(prefix + "…")
+        assert len(message) == len(prefix) + MAX_STDERR_CHARS
+
+    @pytest.mark.parametrize(
+        "kwargs, prefix",
+        [
+            ({"incomplete_reason": "every request failed"}, "Garak scan incomplete: every request failed: "),
+            ({"timed_out": True}, "Garak scan failed (rc=1, timed_out=True): "),
+        ],
+        ids=["incomplete", "timeout"],
+    )
+    @patch("llama_stack_provider_trustyai_garak.core.garak_runner.run_garak_scan")
+    def test_incomplete_or_timeout_keeps_traceback_tail(self, mock_scan, tmp_path, kwargs, prefix):
+        """The incomplete/timeout wording must not hide stderr's final exception."""
+        traceback = 'Traceback (most recent call last):\n  File "scan.py", line 7\nValueError: bad model\n'
+        stderr = "progress\n" * 100 + traceback
+        mock_scan.return_value = GarakScanResult(1, "", stderr, tmp_path / "scan", **kwargs)
+
+        with pytest.raises(GarakError) as raised:
+            setup_and_run_garak(json.dumps({"plugins": {}}), None, tmp_path, 300)
+        message = str(raised.value)
+        assert message.endswith(traceback)
+        assert message.startswith(prefix + "…")
+        assert len(message) == len(prefix) + MAX_STDERR_CHARS
 
     @patch("llama_stack_provider_trustyai_garak.core.garak_runner.run_garak_scan")
     def test_incomplete_scan_is_not_reported_as_a_crash(self, mock_scan):

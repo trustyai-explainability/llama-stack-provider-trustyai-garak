@@ -23,6 +23,7 @@ from llama_stack_provider_trustyai_garak.evalhub.kfp_failures import (
 BUCKET = "bucket"
 PREFIX = failures_prefix("evalhub-garak-kfp")
 RUN_ID = "run-1"
+STDERR_TAIL = "x" * (MAX_STDERR_CHARS - len("…boom")) + "boom"
 KEY = f"{BUCKET}/{failure_key(PREFIX, RUN_ID)}"
 
 
@@ -40,7 +41,7 @@ def _scan_error(tmp_path, **overrides):
     fields = dict(
         returncode=3,
         stdout="",
-        stderr="x" * 2000,
+        stderr="progress\n" + STDERR_TAIL,
         report_prefix=tmp_path / "scan",
         timed_out=True,
         log_errors=["ERROR one", "ERROR two"],
@@ -67,7 +68,7 @@ class TestFailureRecord:
             "returncode": 3,
             "timed_out": True,
             "incomplete_reason": None,
-            "stderr": "x" * MAX_STDERR_CHARS,
+            "stderr": "…" + STDERR_TAIL,
             "log_errors": ["ERROR one", "ERROR two"],
         }
 
@@ -144,7 +145,7 @@ class TestResultFromFailureRecord:
         assert not result.success
         assert result.returncode == 3
         assert result.timed_out is True
-        assert result.stderr == "x" * MAX_STDERR_CHARS
+        assert result.stderr == "…" + STDERR_TAIL
         assert result.log_errors == ["ERROR one", "ERROR two"]
         assert result.failed_step is None, "garak ran: the job error reads as in simple mode"
         assert result.report_prefix == tmp_path / "scan"

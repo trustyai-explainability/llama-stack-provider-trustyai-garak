@@ -85,6 +85,12 @@ class GarakScanResult:
             "(e.g. vLLM --max-model-len)."
         )
 
+    def stderr_excerpt(self) -> str:
+        """Keep the end of stderr so a traceback's final error survives truncation."""
+        if len(self.stderr) <= MAX_STDERR_CHARS:
+            return self.stderr
+        return "…" + self.stderr[-(MAX_STDERR_CHARS - 1) :]
+
     def log_errors_excerpt(self) -> str:
         """The scan.log ERROR/WARNING lines to append to a failure message, capped.
 

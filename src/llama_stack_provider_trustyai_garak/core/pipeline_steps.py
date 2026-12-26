@@ -19,7 +19,7 @@ import pandas as pd
 from ..constants import AGENT_CONFIG_FILE, AGENT_CONTEXT_KEY, DEFAULT_SDG_FLOW_ID
 from ..errors import GarakScanError, GarakValidationError
 
-from .garak_runner import MAX_STDERR_CHARS, GarakScanResult
+from .garak_runner import GarakScanResult
 
 logger = logging.getLogger(__name__)
 
@@ -699,11 +699,13 @@ def setup_and_run_garak(
         if result.incomplete_reason:
             # garak exited 0, so "failed (rc=0)" would read like a crash.
             error_msg = f"Garak scan incomplete: {result.incomplete_reason}"
+            if result.stderr:
+                error_msg += f": {result.stderr_excerpt()}"
         else:
             error_msg = (
                 f"Garak scan failed (rc={result.returncode}, "
                 f"timed_out={result.timed_out}): "
-                f"{result.stderr[:MAX_STDERR_CHARS] if result.stderr else 'no stderr'}"
+                f"{result.stderr_excerpt() or 'no stderr'}"
             )
         error_msg += result.log_errors_excerpt()
         # Lead with the cause when the target rejected requests for its context window.
