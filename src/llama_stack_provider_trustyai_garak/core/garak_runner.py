@@ -52,6 +52,8 @@ class GarakScanResult:
     stderr: str
     report_prefix: Path
     timed_out: bool = False
+    # What timed out, when it was not garak itself, e.g. waiting for a KFP run.
+    timeout_reason: str | None = None
     log_errors: list[str] = field(default_factory=list)
     # Set when garak exited 0 but did not finish the scan (see _incomplete_scan_reason).
     incomplete_reason: str | None = None

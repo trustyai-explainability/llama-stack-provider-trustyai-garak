@@ -203,7 +203,7 @@ class GarakAdapter(FrameworkAdapter):
 
             if not result.success:
                 if result.timed_out:
-                    error_msg = f"Scan timed out after {timeout} seconds"
+                    error_msg = result.timeout_reason or f"Scan timed out after {timeout} seconds"
                 elif result.failed_step:
                     error_msg = f"KFP step {result.failed_step} failed: {result.stderr[:MAX_STDERR_CHARS]}"
                 elif result.incomplete_reason:
@@ -857,6 +857,10 @@ class GarakAdapter(FrameworkAdapter):
         )
 
         timed_out = final_state == "TIMED_OUT"
+        timeout_reason = None
+        if timed_out:
+            timeout_reason = f"KFP run {kfp_run_id} didn't finish within {poll_timeout} seconds"
+            self._terminate_kfp_run(kfp_client, kfp_run_id)
         report_prefix = scan_dir / "scan"
 
         if final_state == "SUCCEEDED":
@@ -866,7 +870,7 @@ class GarakAdapter(FrameworkAdapter):
             return GarakScanResult(returncode=0, stdout="", stderr="", report_prefix=report_prefix), scan_dir
 
         # Only a FAILED run has a step that failed. After a polling timeout the run may
-        # still be going; a canceled run's interrupted step may show as FAILED but didn't fail.
+        # still be stopping; a canceled run's interrupted step may show as FAILED but didn't fail.
         result = (
             self._kfp_failure_result(kfp_config, kfp_run_id, final_run, s3_prefix, report_prefix)
             if final_state == "FAILED"
@@ -879,8 +883,21 @@ class GarakAdapter(FrameworkAdapter):
                 stderr=f"KFP run {kfp_run_id} ended with state: {final_state}",
                 report_prefix=report_prefix,
                 timed_out=timed_out,
+                timeout_reason=timeout_reason,
             )
         return result, scan_dir
+
+    @staticmethod
+    def _terminate_kfp_run(kfp_client: Any, run_id: str) -> None:
+        """Cancel a run nobody waits for any more, so that it stops calling the target model.
+
+        The job has failed already, so a cancel that doesn't go through is only logged.
+        """
+        try:
+            kfp_client.terminate_run(run_id)
+            logger.info("Canceled KFP run %s", run_id)
+        except Exception as exc:
+            logger.warning("Could not cancel KFP run %s; it may still be running: %s", run_id, exc)
 
     def _kfp_failure_result(
         self, kfp_config: "KFPConfig", run_id: str, run, s3_prefix: str, report_prefix: Path
