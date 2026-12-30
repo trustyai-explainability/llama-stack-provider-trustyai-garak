@@ -5285,27 +5285,37 @@ def test_kfp_sample_export_uploaded_before_reference(
             }
         )
     )
+    monkeypatch.setattr(module, "mkdtemp", lambda **kw: str(scan_dir))
     monkeypatch.setattr(
         adapter,
-        "_run_via_kfp",
-        lambda *a, **kw: (
-            module.GarakScanResult(returncode=0, stdout="", stderr="", report_prefix=report_prefix),
-            scan_dir,
-        ),
+        "_create_kfp_client",
+        lambda cfg: SimpleNamespace(create_run_from_pipeline_func=lambda *a, **kw: SimpleNamespace(run_id="run-1")),
+    )
+    monkeypatch.setattr(adapter, "_poll_kfp_run", lambda *a, **kw: ("SUCCEEDED", None))
+    downloads = []
+    monkeypatch.setattr(
+        adapter, "_download_results_from_s3", lambda bucket, prefix, *a, **kw: downloads.append((bucket, prefix))
     )
     monkeypatch.setattr(adapter, "_parse_results", lambda *a, **kw: ([], None, 2, {}))
     monkeypatch.setattr(
         KFPConfig,
         "from_env_and_config",
         lambda *a: SimpleNamespace(
-            s3_secret_name="test-secret", namespace="test", s3_prefix="runs", s3_bucket=bucket_override or ""
+            s3_secret_name="test-secret",
+            namespace="test",
+            s3_prefix="runs",
+            s3_bucket=bucket_override or "",
+            experiment_name="test",
+            poll_interval_seconds=1,
         ),
     )
+    # The Secret changes while the scan runs: a second read gives another bucket.
+    secret_buckets = iter(["secret-bucket", "changed-bucket"])
     monkeypatch.setattr(
         adapter,
         "_read_s3_credentials_from_secret",
         lambda *a: dict(
-            bucket="secret-bucket",
+            bucket=next(secret_buckets),
             endpoint_url="http://s3.example",
             access_key="fake",
             secret_key="fake",
@@ -5335,6 +5345,7 @@ def test_kfp_sample_export_uploaded_before_reference(
     callbacks = SimpleNamespace(report_status=lambda update: None)
     results = adapter.run_benchmark_job(job, callbacks)
     assert results.num_examples_evaluated == 2
+    assert downloads == [(expected_bucket, "runs/job/execution-test")]
     artifacts = results.evaluation_metadata["artifacts"]
     assert artifacts["scan_report"] == f"s3://{expected_bucket}/runs/job/execution-test/scan.report.jsonl"
     if upload_fails and save_samples is not False:

@@ -313,40 +313,22 @@ class GarakAdapter(FrameworkAdapter):
             }
 
             if execution_mode == EXECUTION_MODE_KFP:
-                from .kfp_pipeline import KFPConfig
-
-                # Resolve every artifact URI with the same config/Secret/env
-                # precedence used for downloads, even when samples are disabled.
-                resolved = None
-                s3_prefix = ""
-                try:
-                    kfp_config = KFPConfig.from_env_and_config(benchmark_config)
-                    creds = (
-                        self._read_s3_credentials_from_secret(kfp_config.s3_secret_name, kfp_config.namespace)
-                        if kfp_config.s3_secret_name
-                        else {}
-                    )
-                    resolved = self._resolve_s3_credentials(kfp_config, creds)
-                    s3_prefix = f"{kfp_config.s3_prefix}/{config.id}/{scan_dir.name}"
-                except Exception as exc:
-                    logger.warning("Unable to resolve KFP artifact locations: %s", exc)
-                _bucket = resolved["bucket"] if resolved else ""
+                # The scan files are where the run's download found them. Resolving the
+                # location again could give a different bucket.
+                s3_location = result.s3_location or {}
+                _bucket = s3_location.get("bucket") or ""
+                s3_prefix = s3_location.get("prefix", "")
 
                 artifact_keys: dict[str, str] = {
                     "scan_report": f"{s3_prefix}/scan.report.jsonl",
                     "scan_html_report": f"{s3_prefix}/scan.report.html",
                     "scan_hitlog": f"{s3_prefix}/scan.hitlog.jsonl",
                 }
-                if sample_file is not None and resolved and _bucket:
+                if sample_file is not None and _bucket:
                     # Publish the URI only after upload succeeds; a failed optional
                     # upload must not discard the completed evaluation results.
                     try:
-                        s3 = self._create_s3_client(
-                            endpoint_url=resolved["endpoint_url"],
-                            access_key=resolved["access_key"],
-                            secret_key=resolved["secret_key"],
-                            region=resolved["region"],
-                        )
+                        s3 = self._create_s3_client(**s3_location["client"])
                         sample_key = f"{s3_prefix}/sample_results.jsonl"
                         s3.upload_file(str(sample_file), _bucket, sample_key)
                         artifact_keys["sample_results"] = sample_key
@@ -862,8 +844,16 @@ class GarakAdapter(FrameworkAdapter):
         if final_state == "SUCCEEDED":
             logger.info("Downloading scan results from S3")
             s3_creds = self._kfp_s3_credentials(kfp_config)
-            self._download_results_from_s3(s3_creds.pop("bucket"), s3_prefix, scan_dir, **s3_creds)
-            return GarakScanResult(returncode=0, stdout="", stderr="", report_prefix=report_prefix), scan_dir
+            bucket = s3_creds.pop("bucket")
+            self._download_results_from_s3(bucket, s3_prefix, scan_dir, **s3_creds)
+            result = GarakScanResult(
+                returncode=0,
+                stdout="",
+                stderr="",
+                report_prefix=report_prefix,
+                s3_location={"bucket": bucket, "prefix": s3_prefix, "client": s3_creds},
+            )
+            return result, scan_dir
 
         # Only a FAILED run has a step that failed. After a polling timeout the run may
         # still be going; a canceled run's interrupted step may show as FAILED but didn't fail.

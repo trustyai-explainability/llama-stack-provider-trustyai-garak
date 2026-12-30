@@ -13,6 +13,7 @@ import threading
 from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
 import re
 
 from ..result_utils import attempt_has_output
@@ -60,6 +61,9 @@ class GarakScanResult:
     artifacts_uri: str | None = None
     # The KFP step that failed, when the failure was not garak's own (see kfp_failures).
     failed_step: str | None = None
+    # Where a KFP run's files were downloaded from: bucket, prefix and the S3 client
+    # settings. Not in the repr, because the settings include the access keys.
+    s3_location: dict[str, Any] | None = field(default=None, repr=False)
 
     @property
     def success(self) -> bool:
