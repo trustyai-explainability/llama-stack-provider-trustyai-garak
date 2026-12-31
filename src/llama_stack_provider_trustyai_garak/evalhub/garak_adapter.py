@@ -404,8 +404,9 @@ class GarakAdapter(FrameworkAdapter):
                 for path, name, media_type in candidates:
                     # One unreadable file must not keep the metrics out of MLflow.
                     try:
-                        if path.exists():
-                            mlflow_artifacts.append(MlflowArtifact(name, path.read_bytes(), media_type))
+                        mlflow_artifacts.append(MlflowArtifact(name, path.read_bytes(), media_type))
+                    except FileNotFoundError:
+                        continue
                     except OSError as exc:
                         logger.warning("Skipping MLflow artifact %s: %s", name, exc)
 
