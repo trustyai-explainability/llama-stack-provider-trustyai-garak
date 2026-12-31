@@ -5782,7 +5782,7 @@ class TestKFPFailureReporting:
         tasks = [SimpleNamespace(display_name=name, state="FAILED") for name in ("root", "executor", *failed)]
         return SimpleNamespace(state="FAILED", run_details=SimpleNamespace(task_details=tasks))
 
-    def _patch_kfp_run(self, monkeypatch, module, final_state, final_run, s3, submitted):
+    def _patch_kfp_run(self, monkeypatch, module, final_state, final_run, s3, submitted, terminate_run):
         kfp_cfg = SimpleNamespace(
             endpoint="http://kfp:8080",
             namespace="ns",
@@ -5809,7 +5809,7 @@ class TestKFPFailureReporting:
         monkeypatch.setattr(
             module.GarakAdapter,
             "_create_kfp_client",
-            lambda self, _cfg: SimpleNamespace(create_run_from_pipeline_func=_create_run),
+            lambda self, _cfg: SimpleNamespace(create_run_from_pipeline_func=_create_run, terminate_run=terminate_run),
         )
         monkeypatch.setattr(
             module.GarakAdapter, "_poll_kfp_run", staticmethod(lambda *a, **kw: (final_state, final_run))
@@ -5830,10 +5830,19 @@ class TestKFPFailureReporting:
         )
         monkeypatch.setattr(module.GarakAdapter, "_create_s3_client", staticmethod(lambda **kw: s3))
 
-    def _run_via_kfp(self, monkeypatch, tmp_path, s3, final_state="FAILED", final_run=None, submitted=None):
+    def _run_via_kfp(
+        self,
+        monkeypatch,
+        tmp_path,
+        s3,
+        final_state="FAILED",
+        final_run=None,
+        submitted=None,
+        terminate_run=lambda _run_id: pytest.fail("must not cancel a run that ended"),
+    ):
         module = _load_evalhub_garak_adapter(monkeypatch)
         submitted = {} if submitted is None else submitted
-        self._patch_kfp_run(monkeypatch, module, final_state, final_run, s3, submitted)
+        self._patch_kfp_run(monkeypatch, module, final_state, final_run, s3, submitted, terminate_run)
         scan_dir = tmp_path / "execution-1"
         scan_dir.mkdir()
         job = SimpleNamespace(
@@ -5964,16 +5973,43 @@ class TestKFPFailureReporting:
         assert result.failed_step is None
 
     def test_adapter_reads_nothing_after_a_poll_timeout(self, monkeypatch, tmp_path, in_memory_s3):
-        """The run may still be going; it has recorded nothing worth reading yet."""
+        """The run may still be stopping; it has recorded nothing worth reading yet."""
         s3 = in_memory_s3()
 
         def _unused(**kwargs):
             raise AssertionError("must not read S3")
 
         s3.get_object = s3.list_objects_v2 = _unused
-        result = self._run_via_kfp(monkeypatch, tmp_path, s3, final_state="TIMED_OUT", final_run=self._kfp_run())
+        result = self._run_via_kfp(
+            monkeypatch,
+            tmp_path,
+            s3,
+            final_state="TIMED_OUT",
+            final_run=self._kfp_run(),
+            terminate_run=lambda _run_id: None,
+        )
         assert result.timed_out
         assert result.artifacts_uri is None
+
+    def test_adapter_cancels_the_run_after_a_poll_timeout(self, monkeypatch, tmp_path, in_memory_s3):
+        canceled = []
+        result = self._run_via_kfp(
+            monkeypatch, tmp_path, in_memory_s3(), final_state="TIMED_OUT", terminate_run=canceled.append
+        )
+        assert canceled == [self.RUN_ID]
+        # Polling goes on for twice the scan's timeout, which is 60 seconds here.
+        assert result.timeout_reason == f"KFP run {self.RUN_ID} didn't finish within 120 seconds"
+
+    def test_a_cancel_that_fails_keeps_the_timeout_as_the_error(self, monkeypatch, tmp_path, in_memory_s3, caplog):
+        def _refuse(_run_id):
+            raise RuntimeError("403 Forbidden")
+
+        result = self._run_via_kfp(
+            monkeypatch, tmp_path, in_memory_s3(), final_state="TIMED_OUT", terminate_run=_refuse
+        )
+        assert result.timed_out
+        assert result.timeout_reason == f"KFP run {self.RUN_ID} didn't finish within 120 seconds"
+        assert "Could not cancel KFP run" in caplog.text
 
     def _job_error(self, monkeypatch, tmp_path, failed) -> tuple[str, list]:
         module = _load_evalhub_garak_adapter(monkeypatch)
@@ -6003,6 +6039,13 @@ class TestKFPFailureReporting:
         assert "scan.log errors:\n2026-12-01 10:00:00,000  ERROR  HTTP 500 on request 0" in message
         assert message.endswith(f"The run's files are at s3://{self.BUCKET}/{self.PREFIX}")
         assert statuses[-1].error_message.message == message
+
+    def test_job_error_for_a_poll_timeout_says_what_was_waited_for(self, monkeypatch, tmp_path):
+        failed = self._run_via_kfp(
+            monkeypatch, tmp_path, None, final_state="TIMED_OUT", terminate_run=lambda _run_id: None
+        )
+        message, _ = self._job_error(monkeypatch, tmp_path, failed)
+        assert message == f"KFP run {self.RUN_ID} didn't finish within 120 seconds"
 
     def test_job_error_for_another_step_names_it(self, monkeypatch, tmp_path):
         from llama_stack_provider_trustyai_garak.core.garak_runner import GarakScanResult
