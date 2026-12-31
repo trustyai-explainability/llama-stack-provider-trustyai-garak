@@ -828,6 +828,67 @@ class TestKFPModeExecution:
         assert result.id == "mlflow-job-3"
         assert not hasattr(result, "mlflow_run_id") or result.mlflow_run_id is None
 
+    @pytest.mark.parametrize("unreadable", ["scan.report.html", "sample_results.jsonl"])
+    def test_mlflow_save_skips_only_the_unreadable_artifact(self, monkeypatch, tmp_path, caplog, unreadable):
+        """A failed artifact read leaves the results and the other artifacts in MLflow."""
+        adapter, job, callbacks, mock_mlflow = self._setup_mlflow_test(monkeypatch, tmp_path, "mlflow-job-4", "run-1")
+        job.parameters["save_sample_results"] = True
+
+        metric = SimpleNamespace(metric_name="attack_success_rate", metric_value=50.0, num_samples=1)
+
+        def _parse(self, result, eval_threshold, art_intents=False):
+            result.report_html.write_text("<html></html>", encoding="utf-8")
+            return [metric], 0.5, 1, {"total_attempts": 1}
+
+        def _save_samples(report, path, *args, **kwargs):
+            path.write_text("{}", encoding="utf-8")
+            return path, 1
+
+        read_bytes = Path.read_bytes
+
+        def _read_bytes(path):
+            if path.name == unreadable:
+                raise OSError("I/O error")
+            return read_bytes(path)
+
+        monkeypatch.setattr(type(adapter), "_parse_results", _parse)
+        monkeypatch.setattr(
+            "llama_stack_provider_trustyai_garak.evalhub.sample_results.save_sample_results", _save_samples
+        )
+        monkeypatch.setattr(Path, "read_bytes", _read_bytes)
+
+        result = adapter.run_benchmark_job(job, callbacks)
+
+        assert result.mlflow_run_id == "run-1"
+        assert metric in mock_mlflow.save.call_args.args[0].results
+        saved = {artifact.name for artifact in mock_mlflow.save.call_args.kwargs["artifacts"]}
+        assert saved == {"scan.report.html", "scan.report.jsonl", "sample_results.jsonl"} - {unreadable}
+        assert f"Skipping MLflow artifact {unreadable}: I/O error" in caplog.text
+        # Artifacts that this scan doesn't produce are left out without a warning.
+        assert caplog.text.count("Skipping MLflow artifact") == 1
+
+    def test_mlflow_save_warns_when_artifact_cannot_be_checked(self, monkeypatch, tmp_path, caplog):
+        """An artifact is reported when even its existence can't be checked."""
+        adapter, job, callbacks, mock_mlflow = self._setup_mlflow_test(monkeypatch, tmp_path, "mlflow-job-5", "run-1")
+        exists = Path.exists
+        read_bytes = Path.read_bytes
+
+        def _exists(path, **kwargs):
+            return path.name != "scan.report.html" and exists(path, **kwargs)
+
+        def _read_bytes(path):
+            if path.name == "scan.report.html":
+                raise PermissionError("Permission denied")
+            return read_bytes(path)
+
+        monkeypatch.setattr(Path, "exists", _exists)
+        monkeypatch.setattr(Path, "read_bytes", _read_bytes)
+
+        result = adapter.run_benchmark_job(job, callbacks)
+
+        assert result.mlflow_run_id == "run-1"
+        assert "Skipping MLflow artifact scan.report.html: Permission denied" in caplog.text
+
 
 class TestS3Download:
     """Tests for S3 download logic in the adapter."""

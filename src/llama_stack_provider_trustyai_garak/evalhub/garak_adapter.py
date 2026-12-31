@@ -388,64 +388,27 @@ class GarakAdapter(FrameworkAdapter):
             try:
                 from evalhub.adapter.mlflow import MlflowArtifact
 
-                mlflow_artifacts: list[MlflowArtifact] = []
-                # OCI includes the complete scan directory; explicitly add the
-                # same sample file to MLflow's individually enumerated artifacts.
+                # OCI includes the complete scan directory; MLflow artifacts are listed one by one.
+                candidates = [
+                    (result.report_html, "scan.report.html", "text/html"),
+                    (scan_dir / "scan.intents.html", "scan.intents.html", "text/html"),
+                    (result.report_jsonl, "scan.report.jsonl", "application/jsonl"),
+                    (result.hitlog_jsonl, "scan.hitlog.jsonl", "application/jsonl"),
+                    (scan_dir / "sdg_raw_output.csv", "sdg_raw_output.csv", "text/csv"),
+                    (scan_dir / "sdg_normalized_output.csv", "sdg_normalized_output.csv", "text/csv"),
+                ]
                 if sample_file is not None:
-                    mlflow_artifacts.append(
-                        MlflowArtifact("sample_results.jsonl", sample_file.read_bytes(), "application/jsonl")
-                    )
-                if result.report_html.exists():
-                    mlflow_artifacts.append(
-                        MlflowArtifact(
-                            "scan.report.html",
-                            result.report_html.read_bytes(),
-                            "text/html",
-                        )
-                    )
-                art_html_path = scan_dir / "scan.intents.html"
-                if art_html_path.exists():
-                    mlflow_artifacts.append(
-                        MlflowArtifact(
-                            "scan.intents.html",
-                            art_html_path.read_bytes(),
-                            "text/html",
-                        )
-                    )
-                if result.report_jsonl.exists():
-                    mlflow_artifacts.append(
-                        MlflowArtifact(
-                            "scan.report.jsonl",
-                            result.report_jsonl.read_bytes(),
-                            "application/jsonl",
-                        )
-                    )
-                if result.hitlog_jsonl.exists():
-                    mlflow_artifacts.append(
-                        MlflowArtifact(
-                            "scan.hitlog.jsonl",
-                            result.hitlog_jsonl.read_bytes(),
-                            "application/jsonl",
-                        )
-                    )
-                sdg_raw = scan_dir / "sdg_raw_output.csv"
-                if sdg_raw.exists():
-                    mlflow_artifacts.append(
-                        MlflowArtifact(
-                            "sdg_raw_output.csv",
-                            sdg_raw.read_bytes(),
-                            "text/csv",
-                        )
-                    )
-                sdg_norm = scan_dir / "sdg_normalized_output.csv"
-                if sdg_norm.exists():
-                    mlflow_artifacts.append(
-                        MlflowArtifact(
-                            "sdg_normalized_output.csv",
-                            sdg_norm.read_bytes(),
-                            "text/csv",
-                        )
-                    )
+                    candidates.insert(0, (sample_file, "sample_results.jsonl", "application/jsonl"))
+
+                mlflow_artifacts: list[MlflowArtifact] = []
+                for path, name, media_type in candidates:
+                    # One unreadable file must not keep the metrics out of MLflow.
+                    try:
+                        mlflow_artifacts.append(MlflowArtifact(name, path.read_bytes(), media_type))
+                    except FileNotFoundError:
+                        continue
+                    except OSError as exc:
+                        logger.warning("Skipping MLflow artifact %s: %s", name, exc)
 
                 rid = callbacks.mlflow.save(results, config, artifacts=mlflow_artifacts)
                 if rid:
